@@ -327,3 +327,47 @@ test('render draws header, log entries, input box and status without color', () 
   }
   tui.shutdown();
 });
+
+test('mouse wheel scrolls the log and mouse mode is enabled/restored', async () => {
+  const app = fakeApp();
+  const { tui, out } = makeTui(app);
+  tui.logHeight = 10;
+  tui._lastTotalLines = 35;
+
+  // SGR mouse reports: 64 = wheel up, 65 = wheel down (3 lines per notch).
+  assert.deepEqual(tui._matchEscape('\x1b[<64;10;5M'), { len: 11, action: 'wheelup' });
+  assert.deepEqual(tui._matchEscape('\x1b[<65;10;5M'), { len: 11, action: 'wheeldown' });
+  // Clicks and horizontal wheel are consumed and ignored.
+  assert.deepEqual(tui._matchEscape('\x1b[<0;10;5M'), { len: 10, action: null });
+  assert.deepEqual(tui._matchEscape('\x1b[<66;10;5M'), { len: 11, action: null });
+
+  tui._handleData('\x1b[<64;10;5M');
+  assert.equal(tui.scrollOffset, 3);
+  tui._handleData('\x1b[<64;10;5M\x1b[<64;10;5M');
+  assert.equal(tui.scrollOffset, 9);
+  tui._handleData('\x1b[<65;10;5M');
+  assert.equal(tui.scrollOffset, 6);
+  // Clamps at both ends.
+  for (let i = 0; i < 20; i++) tui._handleData('\x1b[<64;10;5M');
+  assert.equal(tui.scrollOffset, 25);
+  for (let i = 0; i < 20; i++) tui._handleData('\x1b[<65;10;5M');
+  assert.equal(tui.scrollOffset, 0);
+  // Wheel input never lands in the text input.
+  assert.equal(tui.input, '');
+
+  // Scrolling still works while a permission prompt is pending.
+  app.pendingPermission = { tool: 'write' };
+  tui._handleData('\x1b[<64;10;5M');
+  assert.equal(tui.scrollOffset, 3);
+  app.pendingPermission = null;
+
+  // start() enables mouse reporting, shutdown() disables it again.
+  const started = tui.start();
+  assert.ok(out.join('').includes('\x1b[?1000h'));
+  assert.ok(out.join('').includes('\x1b[?1006h'));
+  tui.shutdown();
+  await started;
+  const raw = out.join('');
+  assert.ok(raw.includes('\x1b[?1006l'));
+  assert.ok(raw.includes('\x1b[?1000l'));
+});

@@ -244,7 +244,7 @@ class Tui {
     this.stdout.on('resize', this._onResize);
     process.on('SIGINT', this._onSig);
     process.on('SIGTERM', this._onSig);
-    let out = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?2004h\x1b[>4;2m\x1b[>1u';
+    let out = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>4;2m\x1b[>1u';
     this.stdout.write(out);
     this.spinTimer = setInterval(() => {
       if (this.app.busy) this.scheduleRender();
@@ -272,7 +272,7 @@ class Tui {
       // ignore
     }
     try {
-      this.stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[>4;0m\x1b[<u\x1b[?1049l');
+      this.stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[>4;0m\x1b[<u\x1b[?1049l');
     } catch {
       // ignore
     }
@@ -439,14 +439,18 @@ class Tui {
     if (this.history.length > 100) this.history = this.history.slice(-100);
   }
 
-  _scroll(delta) {
-    const page = Math.max(1, this.logHeight - 2);
+  _scrollLines(lines) {
     const maxScroll = Math.max(0, this._lastTotalLines - this.logHeight);
-    const next = Math.min(maxScroll, Math.max(0, this.scrollOffset + delta * page));
+    const next = Math.min(maxScroll, Math.max(0, this.scrollOffset + lines));
     if (next !== this.scrollOffset) {
       this.scrollOffset = next;
       this.scheduleRender();
     }
+  }
+
+  _scroll(delta) {
+    const page = Math.max(1, this.logHeight - 2);
+    this._scrollLines(delta * page);
   }
 
   _onEnter() {
@@ -551,6 +555,17 @@ class Tui {
       const map = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
       return { len: m[0].length, action: map[m[1]] };
     }
+    // SGR mouse report: CSI < button ; x ; y M/m (wheel: 64=up, 65=down)
+    if ((m = s.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])/))) {
+      const button = Number(m[1]);
+      let action = null;
+      if ((button & 64) !== 0) {
+        const dir = button & 3;
+        if (dir === 0) action = 'wheelup';
+        else if (dir === 1) action = 'wheeldown';
+      }
+      return { len: m[0].length, action };
+    }
     // Generic CSI: params + final byte
     if ((m = s.match(/^\x1b\[([0-9;]*)([~A-Za-z])/))) {
       const params = m[1] || '';
@@ -631,7 +646,11 @@ class Tui {
 
   _performAction(action) {
     if (this.app.pendingPermission) {
-      // Only permission answers and Ctrl+C are accepted while waiting.
+      // Only permission answers, Ctrl+C and log scrolling are accepted while waiting.
+      if (action === 'pageup') this._scroll(1);
+      else if (action === 'pagedown') this._scroll(-1);
+      else if (action === 'wheelup') this._scrollLines(3);
+      else if (action === 'wheeldown') this._scrollLines(-3);
       return;
     }
     switch (action) {
@@ -699,6 +718,12 @@ class Tui {
         break;
       case 'pagedown':
         this._scroll(-1);
+        break;
+      case 'wheelup':
+        this._scrollLines(3);
+        break;
+      case 'wheeldown':
+        this._scrollLines(-3);
         break;
       case 'redraw':
         this.clearNext = true;

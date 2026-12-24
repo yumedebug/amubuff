@@ -6,8 +6,9 @@ const { createRegistry, formatTodos } = require('./tools');
 const { contentText } = require('./tokens');
 const { expandCustomCommand } = require('./config');
 const { saveModelSetting } = require('./config');
+const { runUpdate } = require('./update');
 
-const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'exit', 'quit'];
+const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'update', 'exit', 'quit'];
 
 const PRICE_SOURCE_LABELS = {
   env: '環境変数 AMUBUFF_*_PRICE',
@@ -66,6 +67,7 @@ class App {
     this._subagents = new Map();
     this._compactionEntry = null;
     this._background = null;
+    this._updateRunner = typeof options.updateRunner === 'function' ? options.updateRunner : runUpdate;
     this._debugLines = [];
 
     this.agent = new Agent({
@@ -129,7 +131,7 @@ class App {
     this.addEntry({
       type: 'info',
       kind: 'hint',
-      text: "Enter 送信 / Shift+Enter 改行 / Ctrl+C 中断（2回で終了） / PageUp・PageDown ログスクロール / /help コマンド一覧",
+      text: "Enter 送信 / Shift+Enter 改行 / Ctrl+C 中断（2回で終了） / PageUp・PageDown／マウスホイール ログスクロール / /help コマンド一覧",
     });
     if (c.instructionFiles.length) {
       this.addEntry({
@@ -627,6 +629,8 @@ class App {
           return this.addInfo(formatTodos(this.session.todos), 'todos');
         case 'compact':
           return await this._cmdCompact();
+        case 'update':
+          return await this._cmdUpdate();
         case 'exit':
         case 'quit':
           if (typeof this.onExit === 'function') this.onExit();
@@ -664,6 +668,7 @@ class App {
       '  /cost              トークン使用量と推定コストを表示',
       '  /todos             Todo リストを表示',
       '  /compact           会話履歴を今すぐ要約して圧縮',
+      '  /update            amubuff 本体を最新版に更新（git pull --ff-only）',
       '  /exit, /quit       終了',
     ];
     if (custom.length) {
@@ -679,7 +684,7 @@ class App {
       '  Shift+Enter    改行（CSI-u 対応ターミナル。未対応環境では Ctrl+J または Alt+Enter でも改行）',
       '  Ctrl+C         実行中の処理を中断。待機中にもう一度押すと終了',
       '  ↑ / ↓          入力履歴（複数行入力中はカーソル移動）',
-      '  PageUp/PageDown ログをスクロール',
+      '  PageUp/PageDown / マウスホイール  ログをスクロール',
       '  権限確認中      y = 許可 / n = 拒否 / a = このカテゴリを以降ずっと許可',
       '',
       'モックモードの入力例: read package.json / write out.txt hello / edit out.txt hello => bye / bash echo hi / glob **/*.js / explore',
@@ -848,6 +853,52 @@ class App {
       this.pendingPermission = null;
       this.usage = { ...this.session.usage };
       this.cost = this.agent.calculateCost(this.session.usage);
+      this._notify();
+    }
+  }
+
+  async _cmdUpdate() {
+    if (this.busy || this.commandBusy) return;
+    this.commandBusy = true;
+    this.addInfo('amubuff の更新を確認しています… (git pull --ff-only)', 'update');
+    try {
+      const res = await this._updateRunner();
+      if (!res.ok) {
+        if (res.reason === 'not-git') {
+          this.addError(
+            `更新できません: インストール先 (${res.root}) が git リポジトリではありません。\n` +
+              'git clone したフォルダで npm link した形だと /update が使えます。手動で最新版を入れ直してください。'
+          );
+        } else if (res.reason === 'git-not-found') {
+          this.addError('更新できません: git コマンドが見つかりません。git をインストールしてください。');
+        } else {
+          this.addError(
+            '更新に失敗しました。ローカルの変更や分岐があると --ff-only では取り込めません。' +
+              (res.output ? `\n${res.output}` : '')
+          );
+        }
+        return;
+      }
+      if (!res.updated) {
+        this.addInfo(
+          `すでに最新版です。${res.after ? ` (${res.after.slice(0, 7)})` : ''}` +
+            (res.output ? `\n${res.output}` : ''),
+          'update'
+        );
+        return;
+      }
+      const from = res.before ? res.before.slice(0, 7) : '?';
+      const to = res.after ? res.after.slice(0, 7) : '?';
+      this.addInfo(
+        `amubuff を更新しました: ${from} → ${to}` +
+          (res.output ? `\n${res.output}` : '') +
+          '\n新しいコードを反映するには amubuff を再起動してください（会話は --continue で再開できます）。',
+        'update'
+      );
+    } catch (err) {
+      this.addError(`更新中にエラー: ${err && err.message ? err.message : String(err)}`);
+    } finally {
+      this.commandBusy = false;
       this._notify();
     }
   }

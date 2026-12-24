@@ -9,7 +9,7 @@ const { SessionStore } = require('../src/session');
 const { loadConfig } = require('../src/config');
 const { withTmpDir, writeFile, waitFor, mockConfig } = require('./helpers');
 
-function makeApp(dir, { env = {}, session, resumed = false, resumedInfo = null, config } = {}) {
+function makeApp(dir, { env = {}, session, resumed = false, resumedInfo = null, config, updateRunner } = {}) {
   const cfg = config || mockConfig(dir, env);
   const store = new SessionStore(dir);
   const app = new App({
@@ -18,6 +18,7 @@ function makeApp(dir, { env = {}, session, resumed = false, resumedInfo = null, 
     session: session || store.create({ model: cfg.model }),
     resumed,
     resumedInfo,
+    updateRunner,
   });
   return { cfg, store, app };
 }
@@ -266,4 +267,52 @@ test('App loadSession updates agent session and resets runtime state', withTmpDi
   assert.equal(app.agent.permissions.write, false);
   assert.equal(app.session.model, app.config.model);
   assert.ok(app.entries.some((e) => e.type === 'user' && e.text === 'old message'));
+}));
+
+
+test('App /update reports updated, already-latest and not-git', withTmpDir(async (dir) => {
+  assert.ok(BUILTIN_COMMANDS.includes('update'));
+  let result = {
+    ok: true,
+    updated: true,
+    root: '/opt/amubuff',
+    before: 'aaaaaaa1111111',
+    after: 'bbbbbbb2222222',
+    output: 'Fast-forward',
+  };
+  const { app } = makeApp(dir, {
+    env: { AMUBUFF_MOCK_DELAY_MS: '0' },
+    updateRunner: async () => result,
+  });
+  await app.start();
+  await app.waitForBackground();
+  const updateTexts = () =>
+    app.entries.filter((e) => e.kind === 'update').map((e) => e.text).join('\n');
+
+  app.submit('/help');
+  assert.match(app.entries.filter((e) => e.kind === 'help').pop().text, /\/update/);
+
+  app.submit('/update');
+  await waitFor(() => !app.isBusy() && updateTexts().includes('更新しました'), { label: 'update done' });
+  assert.match(updateTexts(), /aaaaaaa → bbbbbbb/);
+  assert.match(updateTexts(), /再起動/);
+
+  result = { ok: true, updated: false, root: '/opt/amubuff', before: 'bbbbbbb2', after: 'bbbbbbb2222222', output: 'Already up to date.' };
+  app.submit('/update');
+  await waitFor(() => !app.isBusy() && updateTexts().includes('すでに最新版'), { label: 'update latest' });
+
+  result = { ok: false, updated: false, root: '/opt/amubuff', reason: 'not-git', output: '' };
+  app.submit('/update');
+  await waitFor(
+    () => !app.isBusy() && app.entries.some((e) => e.type === 'error' && /git リポジトリではありません/.test(e.text)),
+    { label: 'update not-git' }
+  );
+
+  result = { ok: false, updated: false, root: '/opt/amubuff', reason: 'pull-failed', output: 'fatal: Not possible to fast-forward' };
+  app.submit('/update');
+  await waitFor(
+    () => !app.isBusy() && app.entries.some((e) => e.type === 'error' && /fast-forward/.test(e.text)),
+    { label: 'update failed' }
+  );
+  app.dispose();
 }));
