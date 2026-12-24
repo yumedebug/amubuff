@@ -1,0 +1,31 @@
+{
+  "name": "amubuff",
+  "version": "0.1.0",
+  "description": "Zero-dependency TUI coding agent for OpenAI-compatible APIs (TokenRouter, Malibu, and more)",
+  "license": "MIT",
+  "bin": {
+    "amubuff": "bin/amubuff.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node bin/amubuff.js",
+    "mock": "node bin/amubuff.js --mock",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "coding-agent",
+    "tui",
+    "openai-compatible",
+    "tokenrouter",
+    "malibu",
+    "mcp"
+  ]
+}
