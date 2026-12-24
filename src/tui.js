@@ -1,0 +1,1242 @@
+'use strict';
+
+const { formatTokens, formatCost } = require('./app');
+const { contentText } = require('./tokens');
+
+// ---------------------------------------------------------------------------
+// ANSI / width helpers (zero dependencies, CJK-aware)
+// ---------------------------------------------------------------------------
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripAnsi(s) {
+  return String(s).replace(ANSI_RE, '');
+}
+
+function charWidth(ch) {
+  if (!ch) return 0;
+  const cp = ch.codePointAt(0);
+  if (cp === 0) return 0;
+  if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0x200b ||
+    cp === 0x200c ||
+    cp === 0x200d ||
+    cp === 0xfeff
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function displayWidth(s) {
+  let w = 0;
+  for (const ch of stripAnsi(s)) w += charWidth(ch);
+  return w;
+}
+
+function truncatePlain(text, width, ellipsis = '…') {
+  const s = String(text ?? '');
+  if (width <= 0) return '';
+  if (displayWidth(s) <= width) return s;
+  const ew = displayWidth(ellipsis);
+  let out = '';
+  let w = 0;
+  for (const ch of Array.from(s)) {
+    const cw = charWidth(ch);
+    if (w + cw > width - ew) break;
+    out += ch;
+    w += cw;
+  }
+  return out + ellipsis;
+}
+
+function truncateLeftPlain(text, width, ellipsis = '…') {
+  const s = String(text ?? '');
+  if (width <= 0) return '';
+  if (displayWidth(s) <= width) return s;
+  const ew = displayWidth(ellipsis);
+  let out = '';
+  let w = 0;
+  const chars = Array.from(s);
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const cw = charWidth(chars[i]);
+    if (w + cw > width - ew) break;
+    out = chars[i] + out;
+    w += cw;
+  }
+  return ellipsis + out;
+}
+
+function padToWidth(text, width) {
+  const w = displayWidth(text);
+  if (w >= width) return text;
+  return text + ' '.repeat(width - w);
+}
+
+function wrapPlain(text, width) {
+  const max = Math.max(1, Math.floor(width));
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
+  const out = [];
+  for (const para of normalized.split('\n')) {
+    if (para === '') {
+      out.push('');
+      continue;
+    }
+    let row = '';
+    let rowW = 0;
+    for (const ch of Array.from(para)) {
+      const cw = charWidth(ch);
+      if (rowW + cw > max && row.length > 0) {
+        out.push(row);
+        row = '';
+        rowW = 0;
+      }
+      row += ch;
+      rowW += cw;
+    }
+    out.push(row);
+  }
+  return out.length ? out : [''];
+}
+
+// Returns {rows, cursorRow, cursorCol, width}
+function layoutInput(input, cursor, width) {
+  const max = Math.max(1, width);
+  const cp = Array.from(input);
+  const cur = Math.max(0, Math.min(cp.length, cursor));
+  const rows = [{ chars: [], width: 0 }];
+  let cursorPos = null;
+  const current = () => rows[rows.length - 1];
+  for (let i = 0; i < cp.length; i++) {
+    const ch = cp[i];
+    if (ch === '\n') {
+      rows.push({ chars: [], width: 0 });
+      if (i === cur) cursorPos = { row: rows.length - 1, col: 0 };
+      continue;
+    }
+    const w = charWidth(ch);
+    if (current().chars.length > 0 && current().width + w > max) {
+      rows.push({ chars: [], width: 0 });
+    }
+    if (i === cur) cursorPos = { row: rows.length - 1, col: current().width };
+    current().chars.push(ch);
+    current().width += w;
+  }
+  if (cur >= cp.length) cursorPos = { row: rows.length - 1, col: current().width };
+  if (!cursorPos) cursorPos = { row: 0, col: 0 };
+  return {
+    rows: rows.map((r) => ({ text: r.chars.join(''), width: r.width })),
+    cursorRow: cursorPos.row,
+    cursorCol: cursorPos.col,
+    width: max,
+  };
+}
+
+function sanitizeInsert(text) {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\t/g, '  ')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+}
+
+// ---------------------------------------------------------------------------
+// TUI
+// ---------------------------------------------------------------------------
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const MAX_INPUT_ROWS = 7;
+const MAX_PREVIEW_LINES = 90;
+const MAX_RESULT_LINES = 12;
+const MAX_RESULT_LINES_WITH_PREVIEW = 4;
+
+class Tui {
+  constructor(app, options = {}) {
+    this.app = app;
+    this.stdin = options.stdin || process.stdin;
+    this.stdout = options.stdout || process.stdout;
+    this.color = !options.noColor && !process.env.NO_COLOR && options.color !== false;
+
+    this.input = '';
+    this.cursor = 0;
+    this.history = [];
+    this.historyIndex = -1;
+    this.historyDraft = '';
+    this.scrollOffset = 0;
+    this.statusMessage = '';
+    this.statusTimer = null;
+    this.ctrlCArmed = false;
+    this.ctrlCAt = 0;
+    this.ctrlCTimer = null;
+    this.pending = '';
+    this.pasteMode = false;
+    this.escTimer = null;
+    this.renderTimer = null;
+    this.spinTimer = null;
+    this.clearNext = true;
+    this.stopped = false;
+    this._wasBusy = false;
+    this._wasPending = false;
+    this.busySince = 0;
+    this.logHeight = 1;
+    this._lastTotalLines = 0;
+    this._lastCursorRow = 0;
+    this._lastCursorCol = 0;
+    this._exitResolve = null;
+    this._onData = (chunk) => this._handleData(chunk);
+    this._onResize = () => {
+      this.clearNext = true;
+      this.scheduleRender();
+    };
+    this._onSig = () => {
+      if (this.app.busy) this.app.abort();
+      this.shutdown();
+    };
+  }
+
+  c(code, text) {
+    if (!this.color) return String(text);
+    return `\x1b[${code}m${text}\x1b[0m`;
+  }
+
+  // ------------------------------------------------------------------ lifecycle
+
+  start() {
+    const app = this.app;
+    for (const m of app.session.messages) {
+      if (m && m.role === 'user') {
+        const t = contentText(m.content);
+        if (t && !t.startsWith('[Conversation summary')) this.history.push(t);
+      }
+    }
+    if (this.history.length > 100) this.history = this.history.slice(-100);
+    app.onUpdate = () => this._onAppUpdate();
+    app.onExit = () => this.shutdown();
+    try {
+      this.stdin.setRawMode(true);
+    } catch {
+      // If raw mode is unavailable, rendering still works but keys will not be interactive.
+    }
+    this.stdin.resume();
+    this.stdin.setEncoding('utf8');
+    this.stdin.on('data', this._onData);
+    this.stdout.on('resize', this._onResize);
+    process.on('SIGINT', this._onSig);
+    process.on('SIGTERM', this._onSig);
+    let out = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?2004h\x1b[>4;2m\x1b[>1u';
+    this.stdout.write(out);
+    this.spinTimer = setInterval(() => {
+      if (this.app.busy) this.scheduleRender();
+    }, 90);
+    if (this.spinTimer.unref) this.spinTimer.unref();
+    this.render();
+    return new Promise((resolve) => {
+      this._exitResolve = resolve;
+    });
+  }
+
+  _restoreTerminal() {
+    try {
+      this.stdin.setRawMode(false);
+    } catch {
+      // ignore
+    }
+    try {
+      this.stdin.pause();
+      this.stdin.removeListener('data', this._onData);
+      this.stdout.removeListener('resize', this._onResize);
+      process.removeListener('SIGINT', this._onSig);
+      process.removeListener('SIGTERM', this._onSig);
+    } catch {
+      // ignore
+    }
+    try {
+      this.stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[>4;0m\x1b[<u\x1b[?1049l');
+    } catch {
+      // ignore
+    }
+  }
+
+  shutdown() {
+    if (this.stopped) return;
+    this.stopped = true;
+    for (const t of [this.renderTimer, this.statusTimer, this.ctrlCTimer, this.escTimer, this.spinTimer]) {
+      if (t) clearTimeout(t);
+    }
+    this.spinTimer = null;
+    this._restoreTerminal();
+    try {
+      this.app.onUpdate = () => {};
+      this.app.dispose();
+    } catch {
+      // ignore
+    }
+    if (this._exitResolve) {
+      const r = this._exitResolve;
+      this._exitResolve = null;
+      r();
+    }
+  }
+
+  _onAppUpdate() {
+    const app = this.app;
+    const busy = Boolean(app.busy);
+    const pending = Boolean(app.pendingPermission);
+    if (busy && !this._wasBusy) {
+      this.busySince = Date.now();
+      this.scrollOffset = 0;
+      this.statusMessage = '';
+    }
+    if (!busy && this._wasBusy) {
+      this.busySince = 0;
+      if (this.statusMessage.startsWith('中断中')) {
+        this.statusMessage = '';
+      }
+    }
+    if (pending && !this._wasPending) {
+      this.scrollOffset = 0;
+    }
+    this._wasBusy = busy;
+    this._wasPending = pending;
+    this.scheduleRender();
+  }
+
+  scheduleRender() {
+    if (this.stopped || this.renderTimer) return;
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = null;
+      if (!this.stopped) this.render();
+    }, 16);
+  }
+
+  _setStatus(message, ms = 2500) {
+    this.statusMessage = message || '';
+    if (this.statusTimer) {
+      clearTimeout(this.statusTimer);
+      this.statusTimer = null;
+    }
+    if (message && ms > 0) {
+      this.statusTimer = setTimeout(() => {
+        this.statusTimer = null;
+        this.statusMessage = '';
+        this.scheduleRender();
+      }, ms);
+      if (this.statusTimer.unref) this.statusTimer.unref();
+    }
+    this.scheduleRender();
+  }
+
+  // --------------------------------------------------------------- input editing
+
+  _cp() {
+    return Array.from(this.input);
+  }
+
+  _setInput(text, cursorAtEnd = true) {
+    this.input = String(text ?? '');
+    this.cursor = cursorAtEnd ? Array.from(this.input).length : Math.min(this.cursor, Array.from(this.input).length);
+  }
+
+  _insert(text) {
+    const clean = sanitizeInsert(text);
+    if (!clean) return;
+    const cp = this._cp();
+    const ins = Array.from(clean);
+    cp.splice(this.cursor, 0, ...ins);
+    this.input = cp.join('');
+    this.cursor += ins.length;
+    this.scheduleRender();
+  }
+
+  _backspace() {
+    if (this.cursor <= 0) return;
+    const cp = this._cp();
+    cp.splice(this.cursor - 1, 1);
+    this.input = cp.join('');
+    this.cursor--;
+    this.scheduleRender();
+  }
+
+  _deleteForward() {
+    const cp = this._cp();
+    if (this.cursor >= cp.length) return;
+    cp.splice(this.cursor, 1);
+    this.input = cp.join('');
+    this.scheduleRender();
+  }
+
+  _killToLineEnd() {
+    const cp = this._cp();
+    let end = this.cursor;
+    while (end < cp.length && cp[end] !== '\n') end++;
+    cp.splice(this.cursor, end - this.cursor);
+    this.input = cp.join('');
+    this.scheduleRender();
+  }
+
+  _killWordBack() {
+    const cp = this._cp();
+    let i = this.cursor;
+    while (i > 0 && /\s/.test(cp[i - 1])) i--;
+    while (i > 0 && !/\s/.test(cp[i - 1])) i--;
+    cp.splice(i, this.cursor - i);
+    this.input = cp.join('');
+    this.cursor = i;
+    this.scheduleRender();
+  }
+
+  _historyPrev() {
+    if (!this.history.length) return;
+    if (this.historyIndex === -1) {
+      this.historyDraft = this.input;
+      this.historyIndex = this.history.length - 1;
+    } else if (this.historyIndex > 0) {
+      this.historyIndex--;
+    } else {
+      return;
+    }
+    this._setInput(this.history[this.historyIndex]);
+    this.scheduleRender();
+  }
+
+  _historyNext() {
+    if (this.historyIndex === -1) return;
+    if (this.historyIndex < this.history.length - 1) {
+      this.historyIndex++;
+      this._setInput(this.history[this.historyIndex]);
+    } else {
+      this.historyIndex = -1;
+      this._setInput(this.historyDraft || '');
+    }
+    this.scheduleRender();
+  }
+
+  _pushHistory(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    if (this.history[this.history.length - 1] !== t) this.history.push(t);
+    if (this.history.length > 100) this.history = this.history.slice(-100);
+  }
+
+  _scroll(delta) {
+    const page = Math.max(1, this.logHeight - 2);
+    const maxScroll = Math.max(0, this._lastTotalLines - this.logHeight);
+    const next = Math.min(maxScroll, Math.max(0, this.scrollOffset + delta * page));
+    if (next !== this.scrollOffset) {
+      this.scrollOffset = next;
+      this.scheduleRender();
+    }
+  }
+
+  _onEnter() {
+    if (this.app.pendingPermission) return;
+    if (this.app.isBusy()) {
+      this._setStatus('実行中です。完了してから送信してください。', 1800);
+      return;
+    }
+    const text = this.input;
+    if (!text.trim()) return;
+    this._pushHistory(text);
+    this.input = '';
+    this.cursor = 0;
+    this.historyIndex = -1;
+    this.historyDraft = '';
+    this.scrollOffset = 0;
+    this.statusMessage = '';
+    const accepted = this.app.submit(text);
+    if (!accepted) this._setInput(text);
+    this.scheduleRender();
+  }
+
+  _handleCtrlC() {
+    const now = Date.now();
+    if (this.ctrlCArmed && now - this.ctrlCAt < 3000) {
+      if (this.app.busy) this.app.abort();
+      this.shutdown();
+      return;
+    }
+    this.ctrlCArmed = true;
+    this.ctrlCAt = now;
+    if (this.ctrlCTimer) clearTimeout(this.ctrlCTimer);
+    this.ctrlCTimer = setTimeout(() => {
+      this.ctrlCTimer = null;
+      this.ctrlCArmed = false;
+      this.scheduleRender();
+    }, 3000);
+    if (this.app.busy) {
+      this.app.abort();
+      this._setStatus('中断中… もう一度 Ctrl+C を押すと終了します。', 3000);
+    } else {
+      this._setStatus('終了するにはもう一度 Ctrl+C を押してください（3秒以内）。', 3000);
+    }
+    this.scheduleRender();
+  }
+
+  // ----------------------------------------------------------------- key parsing
+
+  _handleData(chunk) {
+    if (this.stopped) return;
+    this.pending += chunk;
+    this._consumeInput();
+  }
+
+  _setEscTimer() {
+    if (this.escTimer) return;
+    this.escTimer = setTimeout(() => {
+      this.escTimer = null;
+      if (this.pending.startsWith('\x1b')) this.pending = this.pending.slice(1);
+      this._consumeInput();
+    }, 45);
+    if (this.escTimer.unref) this.escTimer.unref();
+  }
+
+  _matchEscape(s) {
+    let m;
+    // Kitty keyboard protocol: CSI code ; modifiers u
+    if ((m = s.match(/^\x1b\[(\d+)(?:;(\d+))?u/))) {
+      const code = Number(m[1]);
+      const mods = m[2] ? Number(m[2]) : 1;
+      const bits = Math.max(0, mods - 1);
+      const shift = (bits & 1) !== 0;
+      const ctrl = (bits & 4) !== 0;
+      if (code === 13) return { len: m[0].length, action: shift ? 'newline' : 'enter' };
+      if (code === 27) return { len: m[0].length, action: null };
+      if (code === 9) return { len: m[0].length, action: shift ? null : 'tab' };
+      if (code === 127) return { len: m[0].length, action: ctrl ? 'killword' : 'backspace' };
+      if (code === 65) return { len: m[0].length, action: 'up' };
+      if (code === 66) return { len: m[0].length, action: 'down' };
+      if (code === 67) return { len: m[0].length, action: 'right' };
+      if (code === 68) return { len: m[0].length, action: 'left' };
+      if (code === 97 && ctrl) return { len: m[0].length, action: 'home' };
+      if (code === 101 && ctrl) return { len: m[0].length, action: 'end' };
+      if (code === 99 && ctrl) return { len: m[0].length, action: 'ctrlc' };
+      if (code === 100 && ctrl) return { len: m[0].length, action: 'ctrld' };
+      if (code === 107 && ctrl) return { len: m[0].length, action: 'killline' };
+      if (code === 117 && ctrl) return { len: m[0].length, action: 'ctrlu' };
+      if (code === 119 && ctrl) return { len: m[0].length, action: 'killword' };
+      return { len: m[0].length, action: null };
+    }
+    // xterm modifyOtherKeys: CSI 27 ; mods ; code ~
+    if ((m = s.match(/^\x1b\[27;(\d+);(\d+)~/))) {
+      const mods = Number(m[1]);
+      const code = Number(m[2]);
+      const shift = ((mods - 1) & 1) !== 0;
+      if (code === 13) return { len: m[0].length, action: shift ? 'newline' : 'enter' };
+      if (code === 9) return { len: m[0].length, action: shift ? null : 'tab' };
+      return { len: m[0].length, action: null };
+    }
+    // SS3 arrows / home / end
+    if ((m = s.match(/^\x1bO([ABCDHF])/))) {
+      const map = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
+      return { len: m[0].length, action: map[m[1]] };
+    }
+    // Generic CSI: params + final byte
+    if ((m = s.match(/^\x1b\[([0-9;]*)([~A-Za-z])/))) {
+      const params = m[1] || '';
+      const final = m[2];
+      const parts = params.split(';');
+      const code = Number(parts[0] || 0);
+      const mods = parts[1] ? Number(parts[1]) : 1;
+      const shift = ((mods - 1) & 1) !== 0;
+      if (final === 'A') return { len: m[0].length, action: 'up' };
+      if (final === 'B') return { len: m[0].length, action: 'down' };
+      if (final === 'C') return { len: m[0].length, action: 'right' };
+      if (final === 'D') return { len: m[0].length, action: 'left' };
+      if (final === 'H') return { len: m[0].length, action: 'home' };
+      if (final === 'F') return { len: m[0].length, action: 'end' };
+      if (final === '~') {
+        if (code === 1 || code === 7) return { len: m[0].length, action: 'home' };
+        if (code === 4 || code === 8) return { len: m[0].length, action: 'end' };
+        if (code === 3) return { len: m[0].length, action: 'delete' };
+        if (code === 5) return { len: m[0].length, action: 'pageup' };
+        if (code === 6) return { len: m[0].length, action: 'pagedown' };
+        if (code === 13) return { len: m[0].length, action: shift || mods === 2 ? 'newline' : 'enter' };
+        return { len: m[0].length, action: null };
+      }
+      return { len: m[0].length, action: null };
+    }
+    if (s.startsWith('\x1b\r') || s.startsWith('\x1b\n')) return { len: 2, action: 'newline' };
+    if (s.startsWith('\x1b\x7f')) return { len: 2, action: 'killword' };
+    if (/^\x1b\[[0-9;?<>]*$/.test(s) || s === '\x1bO') return null; // incomplete sequence: wait briefly
+    // Alt + printable character: consume and ignore.
+    if (/^\x1b[\x20-\x7e]/.test(s)) return { len: 2, action: null };
+    return { len: 1, action: null };
+  }
+
+  _consumeInput() {
+    if (this.escTimer) {
+      clearTimeout(this.escTimer);
+      this.escTimer = null;
+    }
+    while (this.pending.length > 0 && !this.stopped) {
+      if (this.pasteMode) {
+        const end = this.pending.indexOf('\x1b[201~');
+        if (end === -1) {
+          if (this.pending.length > 6) {
+            const safe = this.pending.slice(0, -6);
+            this.pending = this.pending.slice(-6);
+            if (!this.app.pendingPermission) this._insert(safe);
+          }
+          return;
+        }
+        const pasted = this.pending.slice(0, end);
+        this.pending = this.pending.slice(end + 6);
+        this.pasteMode = false;
+        if (!this.app.pendingPermission) this._insert(pasted);
+        continue;
+      }
+      if (this.pending.startsWith('\x1b[200~')) {
+        this.pasteMode = true;
+        this.pending = this.pending.slice(6);
+        continue;
+      }
+      const ch = this.pending[0];
+      if (ch === '\x1b') {
+        const m = this._matchEscape(this.pending);
+        if (m === null) {
+          this._setEscTimer();
+          return;
+        }
+        this.pending = this.pending.slice(m.len);
+        if (m.action) this._performAction(m.action);
+        continue;
+      }
+      const cp = this.pending.codePointAt(0);
+      const c = String.fromCodePoint(cp);
+      this.pending = this.pending.slice(c.length);
+      this._handleChar(c);
+    }
+  }
+
+  _performAction(action) {
+    if (this.app.pendingPermission) {
+      // Only permission answers and Ctrl+C are accepted while waiting.
+      return;
+    }
+    switch (action) {
+      case 'enter':
+        this._onEnter();
+        break;
+      case 'newline':
+        this._insert('\n');
+        break;
+      case 'up':
+        this._historyPrev();
+        break;
+      case 'down':
+        this._historyNext();
+        break;
+      case 'left':
+        if (this.cursor > 0) {
+          this.cursor--;
+          this.scheduleRender();
+        }
+        break;
+      case 'right':
+        if (this.cursor < this._cp().length) {
+          this.cursor++;
+          this.scheduleRender();
+        }
+        break;
+      case 'home':
+        this.cursor = 0;
+        this.scheduleRender();
+        break;
+      case 'end':
+        this.cursor = this._cp().length;
+        this.scheduleRender();
+        break;
+      case 'delete':
+        this._deleteForward();
+        break;
+      case 'backspace':
+        this._backspace();
+        break;
+      case 'tab':
+        this._insert('  ');
+        break;
+      case 'killline':
+        this._killToLineEnd();
+        break;
+      case 'killword':
+        this._killWordBack();
+        break;
+      case 'ctrlu':
+        this.input = '';
+        this.cursor = 0;
+        this.scheduleRender();
+        break;
+      case 'ctrld':
+        if (!this.input) this.shutdown();
+        else this._deleteForward();
+        break;
+      case 'ctrlc':
+        this._handleCtrlC();
+        break;
+      case 'pageup':
+        this._scroll(1);
+        break;
+      case 'pagedown':
+        this._scroll(-1);
+        break;
+      case 'redraw':
+        this.clearNext = true;
+        this.scheduleRender();
+        break;
+      default:
+        break;
+    }
+  }
+
+  _handleChar(ch) {
+    const app = this.app;
+    if (ch === '\x03') {
+      this._handleCtrlC();
+      return;
+    }
+    if (app.pendingPermission) {
+      const k = ch.toLowerCase();
+      if (k === 'y') app.resolvePermission('yes');
+      else if (k === 'n') app.resolvePermission('no');
+      else if (k === 'a') app.resolvePermission('always');
+      return;
+    }
+    const code = ch.codePointAt(0);
+    switch (ch) {
+      case '\r':
+        this._onEnter();
+        return;
+      case '\n':
+        this._insert('\n');
+        return;
+      case '\x7f':
+      case '\b':
+        this._backspace();
+        return;
+      case '\x04':
+        if (!this.input) this.shutdown();
+        else this._deleteForward();
+        return;
+      case '\x01':
+        this.cursor = 0;
+        this.scheduleRender();
+        return;
+      case '\x05':
+        this.cursor = this._cp().length;
+        this.scheduleRender();
+        return;
+      case '\x0b':
+        this._killToLineEnd();
+        return;
+      case '\x15':
+        this.input = '';
+        this.cursor = 0;
+        this.scheduleRender();
+        return;
+      case '\x17':
+        this._killWordBack();
+        return;
+      case '\x0c':
+        this.clearNext = true;
+        this.scheduleRender();
+        return;
+      case '\t':
+        this._insert('  ');
+        return;
+      default:
+        break;
+    }
+    if (code < 32) return;
+    this._insert(ch);
+  }
+
+  // ------------------------------------------------------------------ rendering
+
+  _shortCwd(maxWidth) {
+    const cwd = this.app.config.cwd || '';
+    const home = this.app.config.home || '';
+    let text = cwd;
+    if (home && (cwd === home || cwd.startsWith(home + '/'))) text = '~' + cwd.slice(home.length);
+    return truncateLeftPlain(text, maxWidth);
+  }
+
+  _composeHeader(cols) {
+    const app = this.app;
+    const bg = '48;5;236';
+    const cfg = app.config;
+    const version = `v${cfg.version}`;
+    const brandRich = ` amubuff ${version} `;
+    const brandShort = ' amubuff ';
+    const provider = cfg.mock ? 'mock' : cfg.provider || 'API';
+    const model = cfg.model || '(no model)';
+    const rightPlain = ` tok ${formatTokens(app.usage.totalTokens)} │ ${formatCost(app.cost && app.cost.amount)} `;
+    const rightSegs = [
+      { t: ' ', c: bg },
+      { t: `tok ${formatTokens(app.usage.totalTokens)}`, c: `38;5;252;${bg}` },
+      { t: ' │ ', c: `38;5;240;${bg}` },
+      { t: formatCost(app.cost && app.cost.amount), c: `38;5;114;${bg}` },
+      { t: ' ', c: bg },
+    ];
+    const w = (segs) => segs.reduce((n, s) => n + displayWidth(s.t), 0);
+    const rightW = displayWidth(rightPlain);
+    const cwdDisplay = this._shortCwd(200);
+    const templates = [
+      [
+        { t: brandRich, c: `1;38;5;213;${bg}` },
+        { t: '│ ', c: `38;5;240;${bg}` },
+        { t: provider + ' ', c: `38;5;45;${bg}` },
+        { t: '│ ', c: `38;5;240;${bg}` },
+        { t: model + ' ', c: `1;38;5;255;${bg}` },
+      ],
+      [
+        { t: brandShort, c: `1;38;5;213;${bg}` },
+        { t: '│ ', c: `38;5;240;${bg}` },
+        { t: provider + ' ', c: `38;5;45;${bg}` },
+        { t: '│ ', c: `38;5;240;${bg}` },
+        { t: model + ' ', c: `1;38;5;255;${bg}` },
+      ],
+      [
+        { t: brandShort, c: `1;38;5;213;${bg}` },
+        { t: '│ ', c: `38;5;240;${bg}` },
+        { t: model + ' ', c: `1;38;5;255;${bg}` },
+      ],
+    ];
+    let chosen = null;
+    for (const tpl of templates) {
+      const baseW = w(tpl);
+      const room = cols - baseW - rightW;
+      if (room >= 0) {
+        chosen = { segs: tpl.slice(), room };
+        break;
+      }
+    }
+    if (!chosen) {
+      const availModel = Math.max(4, cols - rightW - displayWidth(brandShort) - 3);
+      chosen = {
+        segs: [
+          { t: brandShort, c: `1;38;5;213;${bg}` },
+          { t: '│ ', c: `38;5;240;${bg}` },
+          { t: truncatePlain(model, availModel), c: `1;38;5;255;${bg}` },
+        ],
+        room: 0,
+      };
+    }
+    if (chosen.room >= 8) {
+      const roomForCwd = chosen.room - 3; // "│ " + " "
+      if (roomForCwd >= 4) {
+        const cwdCut = truncateLeftPlain(cwdDisplay, Math.max(4, roomForCwd));
+        chosen.segs.push({ t: '│ ', c: `38;5;240;${bg}` }, { t: cwdCut, c: `38;5;247;${bg}` }, { t: ' ', c: bg });
+      }
+    }
+    if (w(chosen.segs) + rightW > cols) {
+      // Last-resort fit: trim trailing optional cwd segments.
+      while (chosen.segs.length > 3 && w(chosen.segs) + rightW > cols) chosen.segs.pop();
+    }
+    const used = w(chosen.segs);
+    const filler = Math.max(0, cols - used - rightW);
+    let line = chosen.segs.map((s) => this.c(s.c, s.t)).join('');
+    line += this.c(bg, ' '.repeat(filler));
+    line += rightSegs.map((s) => this.c(s.c, s.t)).join('');
+    return padToWidth(line, cols);
+  }
+
+  _composeStatus(cols) {
+    const app = this.app;
+    const bg = '48;5;236';
+    let text;
+    let style;
+    if (app.pendingPermission) {
+      const p = app.pendingPermission;
+      const subLabel = p.scope && p.scope.subagentType ? ` [${p.scope.subagentType}]` : '';
+      text = ` ⏳ 権限待ち: ${p.category} — ${p.tool}${subLabel}${p.summary ? ' ' + p.summary : ''}  ／  [y] 許可  [n] 拒否  [a] 以降ずっと許可 `;
+      style = '1;38;5;16;48;5;221';
+      text = truncatePlain(text, cols, '…');
+      return padToWidth(this.c(style, text), cols);
+    }
+    if (app.busy) {
+      const frame = SPINNER[Math.floor(Date.now() / 90) % SPINNER.length];
+      const elapsed = this.busySince ? Math.max(0, Math.floor((Date.now() - this.busySince) / 1000)) : 0;
+      const aborting = app.agent && app.agent.activeAbort && app.agent.activeAbort.signal.aborted;
+      text = ` ${frame} ${aborting ? '中断中…' : '実行中…'} ${elapsed}s  ·  Ctrl+C 中断（2回で終了）`;
+      style = `38;5;45;${bg}`;
+    } else {
+      const msg = this.statusMessage || '待機中 — Enter 送信 · Shift+Enter 改行 · Ctrl+C 中断/終了';
+      text = ` ${this.statusMessage ? '!' : '✓'} ${msg}`;
+      style = `38;${this.statusMessage ? '221' : '245'};${bg}`;
+    }
+    const right = this.scrollOffset > 0 ? `▲ スクロール中 (下端まで ${this.scrollOffset} 行) ` : '';
+    const avail = Math.max(4, cols - displayWidth(right));
+    let left = truncatePlain(text, avail, '…');
+    const filler = Math.max(0, cols - displayWidth(left) - displayWidth(right));
+    const line = this.c(style, left) + this.c(bg, ' '.repeat(filler)) + (right ? this.c(`38;5;221;${bg}`, right) : '');
+    return padToWidth(line, cols);
+  }
+
+  _renderEntry(entry, cw) {
+    const out = [];
+    const c = (code, text) => this.c(code, text);
+    const blank = () => out.push('');
+    const addWrapped = (text, width, prefixFn, styleCode) => {
+      const lines = wrapPlain(text, Math.max(1, width));
+      for (const l of lines) {
+        if (l === '') out.push(prefixFn ? prefixFn('', true) : '');
+        else out.push((prefixFn ? prefixFn(l, false) : '') + (styleCode ? c(styleCode, l) : l));
+      }
+    };
+
+    if (entry.type === 'user') {
+      blank();
+      out.push(c('1;38;5;75', '▌ You'));
+      const width = Math.max(1, cw - 2);
+      for (const l of wrapPlain(entry.text, width)) {
+        out.push(c('38;5;75', '▌ ') + (l ? c('38;5;252', l) : ''));
+      }
+      return out;
+    }
+
+    if (entry.type === 'assistant') {
+      blank();
+      let label = c('1;38;5;45', '● amubuff');
+      if (entry.streaming) label += c('38;5;245', ' …');
+      if (entry.aborted) label += c('38;5;221', ' [中断]');
+      if (entry.error) label += c('1;38;5;203', ' [エラー]');
+      out.push(label);
+      const width = Math.max(1, cw - 2);
+      if (!entry.text) {
+        if (entry.streaming) out.push(c('38;5;245', '  …'));
+        return out;
+      }
+      let inFence = false;
+      const rawLines = String(entry.text).replace(/\r\n?/g, '\n').split('\n');
+      for (const raw of rawLines) {
+        const trimmed = raw.trim();
+        const isFence = trimmed.startsWith('```');
+        if (isFence) inFence = !inFence;
+        const codeStyle = inFence || isFence;
+        for (const l of wrapPlain(raw, width)) {
+          if (!l) {
+            out.push('');
+            continue;
+          }
+          let code = '38;5;252';
+          if (codeStyle) code = '38;5;114';
+          else if (/^#{1,6}\s/.test(l)) code = '1;38;5;255';
+          else if (/^[-*+]\s/.test(l) || /^\d+\.\s/.test(l)) code = '38;5;252';
+          else if (l.startsWith('>')) code = '3;38;5;245';
+          out.push('  ' + c(code, l));
+        }
+      }
+      return out;
+    }
+
+    if (entry.type === 'subagent') {
+      blank();
+      const running = entry.status === 'running';
+      const icon = running ? '◆' : entry.status === 'done' ? '✓' : entry.status === 'aborted' ? '■' : '✗';
+      const iconCode = running ? '1;38;5;177' : entry.status === 'done' ? '38;5;114' : entry.status === 'aborted' ? '38;5;245' : '1;38;5;203';
+      const state = running ? '実行中…' : entry.status === 'done' ? '完了' : entry.status === 'aborted' ? '中断' : '失敗';
+      const stateCode = running ? '38;5;221' : entry.status === 'done' ? '38;5;114' : entry.status === 'aborted' ? '38;5;245' : '38;5;203';
+      const headPlain = `${icon} subagent [${entry.subagentType}] ${entry.description || ''}`;
+      const statePlain = `  ${state}`;
+      out.push(
+        c(iconCode, `${icon} subagent`) +
+          ' ' +
+          c('1;38;5;177', `[${entry.subagentType}]`) +
+          ' ' +
+          c('38;5;252', truncatePlain(entry.description || '', Math.max(4, cw - displayWidth(headPlain) - displayWidth(statePlain) - 2))) +
+          c(stateCode, statePlain)
+      );
+      if (entry.prompt) {
+        const p = truncatePlain(String(entry.prompt).replace(/\s+/g, ' '), Math.max(8, cw - 8));
+        out.push(c('38;5;245', '  task: ' + p));
+      }
+      const width = Math.max(1, cw - 2);
+      if (!entry.text && running) {
+        out.push(c('38;5;245', '  …'));
+      } else {
+        for (const l of wrapPlain(entry.text || '', width)) {
+          out.push(l ? '  ' + c('38;5;252', l) : '');
+        }
+      }
+      return out;
+    }
+
+    if (entry.type === 'tool') {
+      blank();
+      const status = entry.status || 'done';
+      const iconMap = { running: '…', waiting: '⏳', done: '✓', error: '✗', denied: '⊘', aborted: '■' };
+      const codeMap = { running: '38;5;221', waiting: '1;38;5;221', done: '38;5;114', error: '1;38;5;203', denied: '38;5;221', aborted: '38;5;245' };
+      const icon = iconMap[status] || '•';
+      const subPrefix = entry.sub ? `↳ [${entry.sub.subagentType}] ` : '';
+      const name = String(entry.name || 'tool');
+      const headBaseW = 2 + displayWidth(subPrefix) + displayWidth(name) + (entry.summary ? 1 : 0);
+      let summary = entry.summary || '';
+      const avail = cw - headBaseW;
+      if (avail < 4) summary = '';
+      else summary = truncatePlain(summary.replace(/\s+/g, ' '), avail);
+      let head = c(codeMap[status] || '38;5;245', icon) + ' ';
+      if (subPrefix) head += c('38;5;177', subPrefix);
+      head += c('1;38;5;220', name);
+      if (summary) head += ' ' + c('38;5;245', summary);
+      out.push(head);
+
+      const preview = entry.preview;
+      if (preview) {
+        const pTitle = preview.title || 'preview';
+        out.push(c('38;5;245', '  ├ ') + c('38;5;250', truncatePlain(pTitle, Math.max(8, cw - 8))));
+        if (preview.diff) {
+          const dlines = String(preview.diff).split('\n');
+          const limit = Math.min(dlines.length, MAX_PREVIEW_LINES);
+          for (let i = 0; i < limit; i++) {
+            const dl = dlines[i];
+            let code = '38;5;245';
+            if (dl.startsWith('+++') || dl.startsWith('---')) code = '1;38;5;255';
+            else if (dl.startsWith('+')) code = '38;5;114';
+            else if (dl.startsWith('-')) code = '38;5;203';
+            else if (dl.startsWith('@@')) code = '38;5;80';
+            for (const l of wrapPlain(dl, Math.max(4, cw - 4))) {
+              out.push(c('38;5;240', '  │ ') + c(code, l));
+            }
+          }
+          if (dlines.length > limit) {
+            out.push(c('38;5;240', '  │ ') + c('38;5;245', `… (残り ${dlines.length - limit} 行の差分は省略)`));
+          }
+        }
+        if (preview.note) {
+          out.push(c('38;5;240', '  │ ') + c('38;5;245', truncatePlain(preview.note, Math.max(4, cw - 4))));
+        }
+        if (!preview.diff && preview.text) {
+          for (const l of wrapPlain(preview.text, Math.max(4, cw - 4)).slice(0, MAX_PREVIEW_LINES)) {
+            out.push(c('38;5;240', '  │ ') + c('38;5;245', l));
+          }
+        }
+      }
+
+      if (entry.result !== null && entry.result !== undefined) {
+        const raw = String(entry.result).replace(/\r\n?/g, '\n');
+        const all = raw.split('\n');
+        while (all.length && all[all.length - 1] === '') all.pop();
+        const maxLines = preview ? MAX_RESULT_LINES_WITH_PREVIEW : MAX_RESULT_LINES;
+        const shown = all.slice(0, maxLines);
+        let resultCode = '38;5;250';
+        if (status === 'error') resultCode = '38;5;203';
+        else if (status === 'denied') resultCode = '38;5;221';
+        else if (status === 'aborted') resultCode = '38;5;245';
+        else if (entry.name === 'bash') {
+          const m = raw.match(/^exit code: (\d+)/);
+          if (m && Number(m[1]) !== 0) resultCode = '38;5;221';
+        }
+        for (const l of shown) {
+          for (const wl of wrapPlain(l, Math.max(4, cw - 4))) {
+            out.push(c('38;5;240', '  │ ') + c(resultCode, wl));
+          }
+        }
+        if (all.length > maxLines) {
+          out.push(c('38;5;240', '  │ ') + c('38;5;245', `… (+${all.length - maxLines} 行。全文はセッションに保存されています)`));
+        }
+      }
+      return out;
+    }
+
+    // info / error
+    const isError = entry.type === 'error';
+    blank();
+    const iconMap = {
+      banner: '◆',
+      hint: '·',
+      compaction: '◌',
+      'compaction-done': '✓',
+      summary: '▸',
+      aborted: '■',
+      error: '✗',
+    };
+    const icon = iconMap[entry.kind] || (isError ? '✗' : '•');
+    let code;
+    if (isError) code = '1;38;5;203';
+    else {
+      switch (entry.kind) {
+        case 'banner':
+          code = '1;38;5;213';
+          break;
+        case 'hint':
+          code = '38;5;245';
+          break;
+        case 'compaction':
+          code = '38;5;221';
+          break;
+        case 'compaction-done':
+          code = '38;5;114';
+          break;
+        case 'summary':
+          code = '38;5;245';
+          break;
+        case 'notice':
+          code = '38;5;221';
+          break;
+        case 'aborted':
+          code = '38;5;221';
+          break;
+        case 'instructions':
+        case 'commands':
+        case 'mcp':
+        case 'model':
+        case 'resume':
+        case 'clear':
+          code = '38;5;80';
+          break;
+        case 'mock':
+          code = '38;5;177';
+          break;
+        case 'help':
+        case 'models':
+        case 'cost':
+        case 'resume-list':
+        case 'todos':
+          code = '38;5;252';
+          break;
+        default:
+          code = isError ? '1;38;5;203' : '38;5;250';
+      }
+    }
+    if (entry.streaming) code = '38;5;221';
+    const width = Math.max(1, cw - 2);
+    const lines = wrapPlain(entry.text || '', width);
+    lines.forEach((l, idx) => {
+      if (l === '') {
+        out.push('');
+        return;
+      }
+      if (idx === 0) out.push(c(code, icon + ' ') + c(code, l));
+      else out.push('  ' + c(code, l));
+    });
+    if (lines.length === 0) out.push(c(code, icon));
+    return out;
+  }
+
+  _flattenLog(cw) {
+    const lines = [];
+    for (const entry of this.app.entries) {
+      const rendered = this._renderEntry(entry, cw);
+      for (const l of rendered) lines.push(l);
+    }
+    return lines;
+  }
+
+  render() {
+    if (this.stopped) return;
+    const cols = Math.max(20, Number(this.stdout.columns) || 80);
+    const rows = Math.max(8, Number(this.stdout.rows) || 24);
+    const cw = Math.max(10, cols - 2);
+    const pending = Boolean(this.app.pendingPermission);
+    const inputWidth = Math.max(4, cols - 4);
+
+    // Input layout decides how many rows the input box needs.
+    const layout = layoutInput(this.input, this.cursor, inputWidth);
+    const totalInputRows = layout.rows.length;
+    const maxVisible = Math.min(MAX_INPUT_ROWS, Math.max(1, rows - 7));
+    const visibleInputRows = Math.min(maxVisible, totalInputRows);
+    let inputStart = 0;
+    if (totalInputRows > visibleInputRows) {
+      inputStart = Math.max(0, Math.min(totalInputRows - visibleInputRows, layout.cursorRow - Math.floor(visibleInputRows / 2)));
+    }
+    const logHeight = Math.max(1, rows - 1 - (visibleInputRows + 2) - 1);
+    this.logHeight = logHeight;
+
+    const allLines = this._flattenLog(cw);
+    this._lastTotalLines = allLines.length;
+    const maxScroll = Math.max(0, allLines.length - logHeight);
+    if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+    if (this.scrollOffset < 0) this.scrollOffset = 0;
+    const end = Math.max(0, Math.min(allLines.length, allLines.length - this.scrollOffset));
+    const start = Math.max(0, end - logHeight);
+    const visible = allLines.slice(start, end);
+    const padTop = logHeight - visible.length;
+
+    const frame = [];
+    frame.push(this._composeHeader(cols));
+    for (let i = 0; i < padTop; i++) frame.push(' '.repeat(cols));
+    for (const line of visible) frame.push(' ' + padToWidth(line, cw) + ' ');
+
+    // Input box
+    const borderCode = pending ? '38;5;221' : this.app.isBusy() ? '38;5;240' : '38;5;245';
+    const topLabel = pending ? '権限確認' : '入力';
+    const topDashes = Math.max(0, cols - 5 - displayWidth(topLabel));
+    frame.push(this.c(borderCode, '╭─ ' + topLabel + ' ' + '─'.repeat(topDashes) + '╮'));
+    const cursorRowDisplay = layout.cursorRow - inputStart;
+    const cursorColDisplay = layout.cursorCol;
+    for (let r = 0; r < visibleInputRows; r++) {
+      const row = layout.rows[inputStart + r] || { text: '', width: 0 };
+      let content;
+      if (!this.input && !pending && r === 0 && inputStart === 0) {
+        const ph = truncatePlain('メッセージを入力… (/help でコマンド一覧)', inputWidth);
+        content = this.c('38;5;240', padToWidth(ph, inputWidth));
+      } else if (!this.input && pending && r === 0 && inputStart === 0) {
+        const ph = truncatePlain('y = 許可 / n = 拒否 / a = 以降ずっと許可', inputWidth);
+        content = this.c('38;5;221', padToWidth(ph, inputWidth));
+      } else {
+        content = padToWidth(row.text, inputWidth);
+        if (pending) content = this.c('38;5;245', content);
+      }
+      frame.push(this.c(borderCode, '│ ') + content + this.c(borderCode, ' │'));
+    }
+    frame.push(this.c(borderCode, '╰' + '─'.repeat(Math.max(0, cols - 2)) + '╯'));
+    frame.push(this._composeStatus(cols));
+
+    // Cursor position inside the input box.
+    const cursorAbsRow = 3 + logHeight + cursorRowDisplay;
+    const cursorAbsCol = Math.min(cols - 1, 3 + cursorColDisplay);
+    this._lastCursorRow = cursorAbsRow;
+    this._lastCursorCol = cursorAbsCol;
+
+    let prefix = '';
+    if (this.clearNext) {
+      prefix = '\x1b[2J\x1b[H';
+      this.clearNext = false;
+    } else {
+      prefix = '\x1b[H';
+    }
+    let data = '\x1b[?25l' + prefix + frame.join('\r\n');
+    if (!pending) data += `\x1b[${cursorAbsRow};${cursorAbsCol}H\x1b[?25h`;
+    // Synchronized output is ignored by terminals that do not support it.
+    try {
+      this.stdout.write('\x1b[?2026h' + data + '\x1b[?2026l');
+    } catch {
+      // Terminal went away.
+    }
+  }
+}
+
+module.exports = {
+  Tui,
+  stripAnsi,
+  charWidth,
+  displayWidth,
+  truncatePlain,
+  truncateLeftPlain,
+  padToWidth,
+  wrapPlain,
+  layoutInput,
+  sanitizeInsert,
+  ANSI_RE,
+};

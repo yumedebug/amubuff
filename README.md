@@ -1,0 +1,327 @@
+# amubuff
+
+ゼロ依存・ビルド不要の Node.js 製ターミナル TUI コーディングエージェントです。
+OpenAI 互換の Chat Completions API（TokenRouter / Malibu / その他の互換エンドポイント）で動作します。
+
+- Node.js **18 以上**（追加の npm パッケージは不要、`npm install` も不要）
+- 実行ファイルは `bin/amubuff.js` のみ。TUI は raw mode + ANSI エスケープで描画
+- API キーがなくても `--mock` で全機能（ツール権限・差分・サブエージェント・圧縮など）を試せます
+
+> 本リポジトリには API キーやトークンを含みません。キーは必ず環境変数（または各自のシェル設定）で渡してください。
+
+## 起動方法
+
+```bash
+git clone https://github.com/yumedebug/amubuff.git
+cd amubuff
+
+# モックモード（APIキー不要・ネットワークなし）
+node bin/amubuff.js --mock
+
+# 実モデル（例: TokenRouter。モデルIDは利用可能なものに置き換え / 省略で自動選択）
+AMUBUFF_API_KEY=sk-xxxxxxxx \
+AMUBUFF_BASE_URL=https://api.tokenrouter.com/v1 \
+AMUBUFF_MODEL=your-model-id \
+node bin/amubuff.js
+```
+
+`package.json` の `bin` を登録しているので、`npm link` 後は `amubuff` コマンドとしても起動できます。
+
+```bash
+npm link
+amubuff --mock
+```
+
+TUI は stdin / stdout が TTY のときに起動します。パイプや CI など非 TTY では自動的にプレーンモード（行単位）になります。`--plain` で明示的にプレーンモードを強制できます。
+
+## API プロバイダ設定
+
+### 環境変数
+
+| 変数 | 説明 |
+| --- | --- |
+| `AMUBUFF_API_KEY` | API キー。最優先で使われます |
+| `AMUBUFF_BASE_URL` | OpenAI 互換 API のベース URL。例: `https://api.tokenrouter.com/v1`。末尾の `/chat/completions` は自動で除去、パスがルートのみなら `/v1` を補完 |
+| `AMUBUFF_MODEL` | モデル ID。未指定時はプロバイダの `/models` から自動選択、または `/model` で変更 |
+| `TOKENROUTER_API_KEY` | `AMUBUFF_API_KEY` 未指定時のフォールバック（`tr_` で始まる場合は `https://api.tokenrouter.io/v1`、それ以外は `https://api.tokenrouter.com/v1`） |
+| `MALIBU_API_KEY` | 同上（Malibu: `https://api.malibu.tech/v1`） |
+| `OPENAI_API_KEY` | 最後のフォールバック |
+
+- `AMUBUFF_BASE_URL` が指定されていれば常に最優先です。
+- キーのみ指定した場合の推論:
+  - `mp_...` → Malibu (`https://api.malibu.tech/v1`)
+  - `tr_...` → TokenRouter (`https://api.tokenrouter.io/v1`)
+  - その他のキー → TokenRouter (`https://api.tokenrouter.com/v1`)
+- モデル ID の優先順位: `-m/--model` > `AMUBUFF_MODEL` > `.amubuff/settings.json` に保存されたモデル（`/model` で保存） > 自動選択。
+
+### TokenRouter の例
+
+```bash
+# tr_ キー（api.tokenrouter.io）。AMUBUFF_MODEL を省略すると自動選択されます
+AMUBUFF_API_KEY=tr_xxxxxxxx \
+node bin/amubuff.js
+
+# sk- キーや明示指定（api.tokenrouter.com）
+AMUBUFF_API_KEY=sk-xxxxxxxx \
+AMUBUFF_BASE_URL=https://api.tokenrouter.com/v1 \
+AMUBUFF_MODEL=gpt-4o-mini \
+node bin/amubuff.js
+```
+
+### Malibu の例
+
+```bash
+AMUBUFF_API_KEY=mp_xxxxxxxx \
+AMUBUFF_BASE_URL=https://api.malibu.tech/v1 \
+AMUBUFF_MODEL=Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2 \
+node bin/amubuff.js
+```
+
+Malibu では `/v1/status` から空きのあるモデルを確認し、自動選択にも利用します。料金は公開の `/v1/rate-card` から取得できた場合に反映します。
+
+### その他の環境変数
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `AMUBUFF_CONTEXT_WINDOW` | `128000` | コンテキスト上限（トークン概算）。4096〜4000000 |
+| `AMUBUFF_MAX_OUTPUT_TOKENS` | `4096` | 1 回の応答の最大出力トークン数（256〜200000） |
+| `AMUBUFF_MAX_TURNS` | `50` | 1 回のユーザー入力に対するツールループ上限（1〜200） |
+| `AMUBUFF_SUBAGENT_MAX_TURNS` | `16` | サブエージェントのツールループ上限（1〜60） |
+| `AMUBUFF_COMPACT_THRESHOLD` | `0.74` | 自動圧縮を始めるコンテキスト使用率（0.4〜0.8） |
+| `AMUBUFF_REQUEST_TIMEOUT_MS` | `300000` | API リクエストのタイムアウト（ms） |
+| `AMUBUFF_MAX_RETRIES` | `2` | 一時的な API エラー時のリトライ回数（0〜5） |
+| `AMUBUFF_BASH_TIMEOUT_MS` | `120000` | `bash` ツールのタイムアウト（ms） |
+| `AMUBUFF_TOOL_OUTPUT_CHARS` | `24000` | ツール結果をモデルへ返す最大文字数（中央省略） |
+| `AMUBUFF_MCP_TIMEOUT_MS` | `60000` | MCP ツール呼び出しのタイムアウト（ms） |
+| `AMUBUFF_INPUT_PRICE` | なし | 入力 100 万トークンあたりの USD 単価（コスト概算の上書き） |
+| `AMUBUFF_OUTPUT_PRICE` | なし | 出力 100 万トークンあたりの USD 単価 |
+| `AMUBUFF_CACHE_READ_PRICE` | 入力単価と同じ | キャッシュヒット入力 100 万トークンあたりの USD 単価 |
+| `AMUBUFF_MOCK` | なし | `1` / `true` でモックモード |
+| `AMUBUFF_MOCK_DELAY_MS` | `9` | モック応答の演出ウェイト（0〜200）。テスト用途では `0` |
+| `AMUBUFF_NO_MCP` | なし | `1` / `true` で MCP サーバーを起動しない（`--no-mcp` と同じ） |
+| `AMUBUFF_DEBUG` | なし | デバッグログを有効化 |
+| `NO_COLOR` | なし | 色なしで描画 |
+
+`.env` は自動では読み込みません。必要なら `set -a; source .env; set +a` のようにシェルから環境変数として読み込んでください（`.env.example` に変数名の雛形があります。`.env` は `.gitignore` 済み）。
+
+### 料金表示について
+
+`/cost` とヘッダーのコストは **概算** です。単価の優先順位は次のとおりです。
+
+1. 環境変数 `AMUBUFF_*_PRICE`
+2. モデルカタログ（`/v1/models` の価格フィールド）
+3. Malibu の `/v1/rate-card`
+4. 組み込みの概算単価（既知のモデル名のみ）
+
+料金情報が不明なモデルは「算出できません」と正直に表示します。実際の請求額はプロバイダの料金ページ・請求書で確認してください。
+トークン数はプロバイダが `usage` を返した場合はその値（キャッシュヒット内訳を含む）、返さない場合は文字数ベースの概算を使用し、概算であることを表示します。
+
+## コマンドラインオプション
+
+```
+amubuff [options] [prompt]
+
+  -m, --model <id>       使用するモデルを指定（AMUBUFF_MODEL より優先）
+  -c, --continue         直前のセッションを再開
+  -r, --resume [id]      セッションを再開（id 省略時は最新。番号・ID・IDの先頭一致）
+      --mock             モックモード（APIキー不要・ネットワークなし）
+      --no-mcp           .amubuff/mcp.json の MCP サーバーを起動しない
+      --plain            行単位のプレーンモードで実行
+  -p, --print <prompt>   1 プロンプトだけ実行して終了（非対話向け）
+  -h, --help             ヘルプ
+  -V, --version          バージョン
+```
+
+位置引数の `prompt` は TUI では入力欄にプリフィルされ、プレーンモードでは最初の入力として扱われます。
+
+## TUI の操作
+
+| キー | 動作 |
+| --- | --- |
+| `Enter` | 送信 |
+| `Shift+Enter` | 改行（CSI-u 対応端末）。未対応端末では `Ctrl+J` または `Alt+Enter` でも改行可 |
+| `Ctrl+C` | 実行中の処理を中断。待機中または中断後 3 秒以内にもう一度押すと終了 |
+| `↑` / `↓` | 入力履歴の呼び出し（複数行入力中は履歴が優先。行移動は左右キーなど） |
+| `PageUp` / `PageDown` | ログをスクロール（スクロール中はステータスに表示） |
+| `←` / `→` / `Home` / `End` | 入力欄のカーソル移動 |
+| `Alt+Backspace` / `Ctrl+W` | 直前の単語を削除 |
+| 権限確認中 | `y` = 今回だけ許可 / `n` = 拒否 / `a` = このカテゴリを以降ずっと許可 |
+
+- ヘッダーにモデル・作業ディレクトリ・累計トークン・推定コストを表示します。
+- 実行中はスピナーと経過時間、権限待ち時は「権限待ち」をステータス行に表示します。
+- ブラケットペースト（複数行貼り付け）に対応しています。
+- 代替スクリーンバッファとカーソル表示を終了時に復元します。
+
+## スラッシュコマンド
+
+| コマンド | 動作 |
+| --- | --- |
+| `/help` | コマンド・キー操作・モック例のヘルプ |
+| `/model` | 利用可能なモデル一覧を表示 |
+| `/model <model-id>` | モデルを変更し `.amubuff/settings.json` に保存 |
+| `/clear` | 会話をクリアして新しいセッションを開始 |
+| `/resume` | 保存済みセッションの一覧を表示 |
+| `/resume <番号\|ID\|IDの先頭\|latest>` | セッションを再開 |
+| `/cost` | トークン使用量・推定コスト・圧縮回数・セッション情報を表示 |
+| `/todos` | 現在の Todo リストを表示 |
+| `/compact` | 会話履歴を今すぐ要約して圧縮 |
+| `/exit` / `/quit` | 終了 |
+| `/<カスタムコマンド>` | `.amubuff/commands/*.md` のテンプレートを展開して送信 |
+
+## ツールと権限
+
+| ツール | 説明 | 権限 |
+| --- | --- | --- |
+| `read` | ファイルを行番号付きで読み取り（`offset` / `limit` 対応） | 不要 |
+| `write` | ファイルを作成・上書き（親ディレクトリ自動作成） | 必要（`write` カテゴリ） |
+| `edit` | 一意な文字列置換（`replace_all` 対応、`oldString`/`newString` エイリアス可） | 必要（`write` カテゴリ） |
+| `bash` | 非対話シェルコマンドを実行し、終了コード・stdout・stderr を返す | 必要（`bash` カテゴリ） |
+| `grep` | 正規表現で検索（`include` / `path` 対応、`node_modules` 等は既定で除外） | 不要 |
+| `glob` | glob パターンでファイル列挙（`**` / `*` / `?` / `{a,b}` 対応） | 不要 |
+| `todowrite` / `todoread` | セッションの Todo リストを更新・取得 | 不要 |
+| `task` | サブエージェント（`explore` / `review` / `general`）を実行 | 不要 |
+| `mcp__<server>__<tool>` | `.amubuff/mcp.json` の MCP ツール | 必要（`mcp` カテゴリ） |
+
+- `write` / `edit` / `mcp` の実行前には **必ず差分プレビューまたは引数の要約を表示** し、確認後に実行します。権限確認前にファイルを変更することはありません。
+- `edit` は差分（`-` / `+`）をプレビューし、一致箇所が 0 件または複数件（`replace_all` 未指定時）ならエラーにします。
+- `write` は既存ファイルの場合も上書き差分をプレビューします。
+- `a` を選ぶと、そのカテゴリ（`write` は write/edit 共通、`bash`、`mcp`）をセッション中ずっと許可します。`/clear` や再起動でリセットされます。
+- 拒否されたツールは実行されず、その旨がモデルへのツール結果として返ります。
+- シェルコマンドはプロジェクトの権限でそのまま実行されます（サンドボックスではありません）。内容を確認してから許可してください。
+
+## セッション
+
+- セッションはプロジェクト配下の `.amubuff/sessions/<id>.json` に保存されます（`.gitignore` 済み）。
+- `--continue` で直前のセッション、`--resume <id>` で指定セッション（番号・ID・ID の先頭一致）を再開します。
+- 会話履歴・Todo・使用トークン・圧縮回数・モデルを保存し、再開時は TUI のログにも履歴を再構成します。
+- `.amubuff/sessions/` には会話内容が含まれるため、共有・コミットしないでください。
+
+## プロジェクト指示ファイル
+
+作業ディレクトリ直下の次のファイルをシステムプロンプトに読み込みます（両方ある場合は両方、各 64KB まで）。
+
+1. `AGENTS.md`
+2. `AMUBUFF.md`
+
+## カスタムコマンド
+
+`.amubuff/commands/<name>.md` に Markdown を置くと `/<name>` として呼び出せます。
+
+```markdown
+---
+description: PR をレビューする
+argument-hint: <number>
+---
+次の PR #$1 をレビューしてください。追加の指示: $ARGUMENTS
+```
+
+- プレースホルダ: `$ARGUMENTS`（引数全体）、`$1`〜`$9`（クォートを考慮して分割した各引数）
+- プレースホルダがないテンプレートに引数を渡すと、末尾に引数が追記されます。
+- フロントマターの `description` は `/help` の一覧に、`argument-hint` は引数ヒントに使われます。
+
+## MCP（stdio）
+
+`.amubuff/mcp.json` で stdio の MCP サーバーを設定できます。次のいずれの形式も受け付けます。
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"],
+      "env": { "SOME_VAR": "value" }
+    }
+  }
+}
+```
+
+```json
+{
+  "mcp": {
+    "local": {
+      "type": "local",
+      "command": ["node", "path/to/server.js"],
+      "environment": { "SOME_VAR": "value" }
+    }
+  }
+}
+```
+
+- 対応トランスポートは **stdio のみ** です（HTTP/SSE は未対応としてエラー表示）。
+- 起動時に `initialize` → `notifications/initialized` → `tools/list`（ページング対応）を行い、各ツールを `mcp__<server>__<tool>` として登録します（64 文字超はハッシュで短縮、重複も回避）。
+- `tools/call` の結果はテキスト/リソースを連結して返します。`isError: true` やタイムアウトはエラーとして扱います。
+- MCP ツールの実行は毎回権限確認（カテゴリ `mcp`、`a` で以降自動許可）が必要です。
+- サーバーの起動失敗や設定エラーは TUI/プレーンのログに表示され、他の機能は継続します。
+- 設定を共有する場合は、`env` に秘密情報を直接書かず、必要に応じて `.amubuff/mcp.json` 自体をコミット対象外にしてください。
+- `--no-mcp` または `AMUBUFF_NO_MCP=1` で MCP を無効化できます。
+
+## サブエージェント
+
+`task` ツールでサブエージェントを実行できます。サブエージェントは独立した短い会話履歴と制限されたツールセットで動き、結果だけを親エージェントに返します。
+
+| 種類 | ツール |
+| --- | --- |
+| `explore` | `read`, `grep`, `glob` |
+| `review` | `read`, `grep`, `glob` |
+| `general` | 組み込みツール一式（`task` を除く） |
+
+- 権限確認はサブエージェント内のツール実行時にも発生します（`write` / `bash` / `mcp`）。サブエージェントは `task` を再帰的に呼びません。
+- モックモードでは `explore` / `review` が `glob **/*` を実際に呼び出してファイル一覧を返すため、サブエージェントのツールループを確認できます。
+
+## Todo 管理
+
+- モデルは `todowrite` で Todo を更新し、`todoread` で取得できます。
+- ステータスは `pending` / `in_progress` / `completed`、優先度は `high` / `medium` / `low`。
+- 現在の Todo はセッションに保存され、システムプロンプトに含まれます。`/todos` で表示できます。
+- モックモードでは `todos [x] done; [~] doing; [ ] todo` の形式で入力できます。
+
+## コンテキスト圧縮
+
+- コンテキスト使用量の概算が `AMUBUFF_COMPACT_THRESHOLD`（既定 0.74）を超えると、古い会話をモデルで要約して置き換えます。
+- 要約は入力が長い場合チャンクに分割して段階的に統合します。
+- `/compact` で手動実行することもできます。
+- 圧縮後は `[Conversation summary — earlier messages were compacted to save context]` を先頭にした要約メッセージと直近の履歴を保持します。
+- 要約に失敗した場合は履歴を保持したまま続行し、警告を表示します。
+- 圧縮の要約 API 呼び出し分もトークン使用量・コストに加算されます。
+
+## モックモード
+
+`--mock`（または `AMUBUFF_MOCK=1`）では API キー・ネットワークなしで動作します。入力パターンの例:
+
+```
+read package.json
+write hello.txt こんにちは
+edit hello.txt こんにちは => hello
+bash echo hi
+!pwd
+grep TODO in **/*.js
+glob **/*.js
+todos [~] 調査; [ ] 修正
+explore
+review
+general テストを書いて
+```
+
+TUI で `write` / `edit` / `bash` を実行すると実際に権限確認と差分プレビューが発生し、許可した場合のみファイル変更・コマンド実行が行われます。
+
+## テスト
+
+```bash
+npm test
+```
+
+Node.js 標準の `node --test` を使用し、設定・料金・diff/glob・ツール・セッション・LLM クライアント（ローカル HTTP サーバー）・MCP（フェイク stdio サーバー）・エージェントループ/権限/サブエージェント/圧縮・App のスラッシュ/カスタムコマンド・TUI ヘルパー/key 解析・プレーンモードの E2E を検証します。追加の依存パッケージはありません。
+
+## 既知の制限・注意
+
+- OpenAI 互換の `/chat/completions`（ストリーミング SSE、非対応プロバイダでは非ストリーミング JSON にフォールバック）のみ対応です。Responses API 等は未対応です。
+- プロバイダが `stream_options.include_usage` を拒否した場合は、それを外して再送し、usage が返らなければ概算トークン数を使用します。
+- MCP は stdio トランスポートと `ping` / `roots/list` のサーバー要求のみ対応です。リソース・プロンプト・サンプリング等は未対応です。
+- 自動モデル選択は `/v1/models` の一覧と Malibu の `/v1/status` に依存します。プロバイダによっては `/model <id>` で明示指定してください。
+- 極端に小さいコンテキスト設定で短い履歴を圧縮すると、要約メッセージの固定ヘッダー分などで概算トークン数が一時的に増えることがあります。
+- 料金・トークン数は概算であり、プロバイダの実際の請求を保証しません。
+- `bash` と MCP サーバーはローカルプロセスとして動作します。権限確認の内容を確認し、信頼できるコマンド・設定のみを使用してください。
+
+## ライセンス
+
+MIT（`LICENSE` を参照）

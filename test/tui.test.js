@@ -1,0 +1,329 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  Tui,
+  stripAnsi,
+  charWidth,
+  displayWidth,
+  truncatePlain,
+  truncateLeftPlain,
+  padToWidth,
+  wrapPlain,
+  layoutInput,
+  sanitizeInsert,
+} = require('../src/tui');
+
+function fakeStreams() {
+  const out = [];
+  const stdout = {
+    write: (s) => {
+      out.push(String(s));
+      return true;
+    },
+    on() {},
+    removeListener() {},
+    columns: 80,
+    rows: 24,
+  };
+  const stdin = {
+    setRawMode() {},
+    resume() {},
+    pause() {},
+    setEncoding() {},
+    on() {},
+    removeListener() {},
+  };
+  return { stdin, stdout, out };
+}
+
+function fakeApp(overrides = {}) {
+  const app = {
+    config: { cwd: '/work/project', home: '/home/user', model: 'mock-model', mock: true, provider: 'mock', version: '0.1.0', maxOutputTokens: 4096, contextWindow: 128000 },
+    session: { messages: [], todos: [], usage: {}, model: 'mock-model' },
+    entries: [],
+    usage: { inputTokens: 1234, outputTokens: 567, cacheReadTokens: 100, totalTokens: 1801, calls: 3 },
+    cost: { amount: 0.0012 },
+    pendingPermission: null,
+    busy: false,
+    isBusy() {
+      return this.busy;
+    },
+    submit(text) {
+      this.submitted.push(text);
+      return true;
+    },
+    abort() {
+      this.aborted = (this.aborted || 0) + 1;
+    },
+    resolvePermission(d) {
+      this.decisions.push(d);
+      this.pendingPermission = null;
+    },
+    dispose() {
+      this.disposed = true;
+    },
+    submitted: [],
+    decisions: [],
+  };
+  Object.assign(app, overrides);
+  return app;
+}
+
+function makeTui(app, overrides = {}) {
+  const streams = fakeStreams();
+  const tui = new Tui(app, {
+    stdin: streams.stdin,
+    stdout: streams.stdout,
+    color: false,
+    ...overrides,
+  });
+  return { tui, ...streams };
+}
+
+test('width helpers treat CJK and emoji as double width', () => {
+  assert.equal(charWidth('a'), 1);
+  assert.equal(charWidth('あ'), 2);
+  assert.equal(charWidth('Ａ'), 2);
+  assert.equal(charWidth('😀'), 2);
+  assert.equal(charWidth('\u0301'), 0);
+  assert.equal(displayWidth('abc'), 3);
+  assert.equal(displayWidth('aあb'), 4);
+  assert.equal(displayWidth('\x1b[31mred\x1b[0m'), 3);
+  assert.equal(stripAnsi('\x1b[1;31mhello\x1b[0m'), 'hello');
+});
+
+test('truncatePlain, truncateLeftPlain and padToWidth respect display width', () => {
+  assert.equal(truncatePlain('abcdef', 10), 'abcdef');
+  assert.equal(displayWidth(truncatePlain('abcdef', 4)), 4);
+  assert.equal(truncatePlain('abcdef', 0), '');
+  const jp = truncatePlain('あいうえお', 5);
+  assert.equal(displayWidth(jp), 5);
+  assert.ok(jp.endsWith('…'));
+  assert.equal(truncateLeftPlain('abcdef', 4), '…def');
+  assert.equal(truncateLeftPlain('/home/user/projects/amubuff', 12).startsWith('…'), true);
+  assert.equal(padToWidth('あ', 4), 'あ  ');
+  assert.equal(padToWidth('abcdef', 3), 'abcdef');
+});
+
+test('wrapPlain wraps by display width and preserves explicit newlines', () => {
+  assert.deepEqual(wrapPlain('hello world', 20), ['hello world']);
+  assert.deepEqual(wrapPlain('abcdef', 4), ['abcd', 'ef']);
+  assert.deepEqual(wrapPlain('a\n\nb', 10), ['a', '', 'b']);
+  const jp = wrapPlain('あいうえ', 4);
+  assert.deepEqual(jp, ['あい', 'うえ']);
+  assert.deepEqual(wrapPlain('', 10), ['']);
+  assert.deepEqual(wrapPlain('a\tb', 10), ['a    b']);
+});
+
+test('layoutInput handles wrapping, newlines and cursor placement', () => {
+  const l1 = layoutInput('hello', 5, 20);
+  assert.equal(l1.rows.length, 1);
+  assert.equal(l1.rows[0].text, 'hello');
+  assert.equal(l1.cursorRow, 0);
+  assert.equal(l1.cursorCol, 5);
+
+  const l2 = layoutInput('hello', 2, 20);
+  assert.equal(l2.cursorRow, 0);
+  assert.equal(l2.cursorCol, 2);
+
+  const l3 = layoutInput('123456', 0, 4);
+  assert.deepEqual(l3.rows.map((r) => r.text), ['1234', '56']);
+  assert.equal(l3.cursorRow, 0);
+  assert.equal(l3.cursorCol, 0);
+
+  const l4 = layoutInput('ab\ncd', 5, 20);
+  assert.deepEqual(l4.rows.map((r) => r.text), ['ab', 'cd']);
+  assert.equal(l4.cursorRow, 1);
+  assert.equal(l4.cursorCol, 2);
+
+  const l5 = layoutInput('ab\n', 3, 20);
+  assert.equal(l5.rows.length, 2);
+  assert.equal(l5.cursorRow, 1);
+  assert.equal(l5.cursorCol, 0);
+
+  const l6 = layoutInput('あいう', 2, 4);
+  assert.deepEqual(l6.rows.map((r) => r.text), ['あい', 'う']);
+  assert.equal(l6.cursorRow, 1);
+  assert.equal(l6.cursorCol, 0);
+
+  const l7 = layoutInput('', 0, 10);
+  assert.equal(l7.rows.length, 1);
+  assert.equal(l7.cursorCol, 0);
+});
+
+test('sanitizeInsert strips control chars and normalizes newlines/tabs', () => {
+  assert.equal(sanitizeInsert('a\r\nb\rc'), 'a\nb\nc');
+  assert.equal(sanitizeInsert('x\ty'), 'x  y');
+  assert.equal(sanitizeInsert('a\x1b[31mb\x00c\x07d'), 'abcd');
+});
+
+test('_matchEscape parses CSI-u, modifyOtherKeys, arrows, paging and Alt keys', () => {
+  const { tui } = makeTui(fakeApp());
+  assert.deepEqual(tui._matchEscape('\x1b[13;2u'), { len: 7, action: 'newline' });
+  assert.deepEqual(tui._matchEscape('\x1b[13u'), { len: 5, action: 'enter' });
+  assert.deepEqual(tui._matchEscape('\x1b[99;5u'), { len: 7, action: 'ctrlc' });
+  assert.deepEqual(tui._matchEscape('\x1b[127;5u'), { len: 8, action: 'killword' });
+  assert.deepEqual(tui._matchEscape('\x1b[65u'), { len: 5, action: 'up' });
+  assert.deepEqual(tui._matchEscape('\x1b[27;2;13~'), { len: 10, action: 'newline' });
+  assert.deepEqual(tui._matchEscape('\x1b[27;1;13~'), { len: 10, action: 'enter' });
+  assert.deepEqual(tui._matchEscape('\x1b[A'), { len: 3, action: 'up' });
+  assert.deepEqual(tui._matchEscape('\x1bOB'), { len: 3, action: 'down' });
+  assert.deepEqual(tui._matchEscape('\x1b[1;5C'), { len: 6, action: 'right' });
+  assert.deepEqual(tui._matchEscape('\x1b[5~'), { len: 4, action: 'pageup' });
+  assert.deepEqual(tui._matchEscape('\x1b[6~'), { len: 4, action: 'pagedown' });
+  assert.deepEqual(tui._matchEscape('\x1b[3~'), { len: 4, action: 'delete' });
+  assert.deepEqual(tui._matchEscape('\x1b[13;2~'), { len: 7, action: 'newline' });
+  assert.deepEqual(tui._matchEscape('\x1b[1~'), { len: 4, action: 'home' });
+  assert.deepEqual(tui._matchEscape('\x1b[4~'), { len: 4, action: 'end' });
+  assert.deepEqual(tui._matchEscape('\x1b\r'), { len: 2, action: 'newline' });
+  assert.deepEqual(tui._matchEscape('\x1bj'), { len: 2, action: null });
+  assert.equal(tui._matchEscape('\x1b['), null, 'incomplete CSI waits for more bytes');
+});
+
+test('typing, editing keys, submit, history and permission keys', () => {
+  const app = fakeApp();
+  const { tui } = makeTui(app);
+
+  tui._handleData('hello');
+  assert.equal(tui.input, 'hello');
+  assert.equal(tui.cursor, 5);
+  tui._handleData('\x7f');
+  assert.equal(tui.input, 'hell');
+  tui._handleData('\x1b[D\x1b[D');
+  assert.equal(tui.cursor, 2);
+  tui._handleData('X');
+  assert.equal(tui.input, 'heXll');
+  tui._handleData('\x01'); // Ctrl+A home
+  assert.equal(tui.cursor, 0);
+  tui._handleData('\x05'); // Ctrl+E end
+  assert.equal(tui.cursor, 5);
+  tui._handleData('\x15'); // Ctrl+U clear
+  assert.equal(tui.input, '');
+
+  // Multi-line editing and submission.
+  tui._handleData('line one');
+  tui._handleData('\x1b[13;2u');
+  tui._handleData('line two');
+  assert.equal(tui.input, 'line one\nline two');
+  tui._handleData('\r');
+  assert.deepEqual(app.submitted, ['line one\nline two']);
+  assert.equal(tui.input, '');
+  assert.equal(tui.history[tui.history.length - 1], 'line one\nline two');
+
+  // History recall with up/down and draft restore.
+  tui._handleData('\x1b[A');
+  assert.equal(tui.input, 'line one\nline two');
+  tui._handleData('\x1b[B');
+  assert.equal(tui.input, '');
+
+  // Backspace at line start joins lines; kill-word and kill-line work.
+  tui._handleData('abc def\x17');
+  assert.equal(tui.input, 'abc ');
+  tui._handleData('ghi\x01\x0b');
+  assert.equal(tui.input, '');
+
+  // Bracketed paste preserves newlines.
+  tui._handleData('\x1b[200~pasted\nlines\x1b[201~');
+  assert.equal(tui.input, 'pasted\nlines');
+  tui._handleData('\x15');
+
+  // Permission waiting state: only y/n/a resolve it; other typing is ignored.
+  app.pendingPermission = { tool: 'write' };
+  tui._handleData('x');
+  assert.equal(tui.input, '');
+  assert.deepEqual(app.decisions, []);
+  tui._handleData('y');
+  assert.deepEqual(app.decisions, ['yes']);
+  app.pendingPermission = { tool: 'write' };
+  tui._handleData('n');
+  app.pendingPermission = { tool: 'write' };
+  tui._handleData('A');
+  assert.deepEqual(app.decisions, ['yes', 'no', 'always']);
+
+  // Enter while busy is rejected with a status message.
+  app.busy = true;
+  tui._handleData('queued\r');
+  assert.match(tui.statusMessage, /実行中/);
+  assert.deepEqual(app.submitted, ['line one\nline two']);
+  tui.shutdown();
+});
+
+test('Ctrl+C arms then shuts down on second press and restores terminal sequences', async () => {
+  const app = fakeApp();
+  const { tui, out } = makeTui(app);
+  tui._handleData('\x03');
+  assert.equal(tui.stopped, false);
+  assert.ok(!app.disposed);
+  assert.match(tui.statusMessage, /もう一度 Ctrl\+C/);
+  tui._handleData('\x03');
+  assert.equal(tui.stopped, true);
+  assert.equal(app.disposed, true);
+  const raw = out.join('');
+  assert.ok(raw.includes('\x1b[?1049l'));
+  assert.ok(raw.includes('\x1b[?25h'));
+  assert.ok(raw.includes('\x1b[?2004l'));
+  assert.ok(raw.includes('\x1b[<u'));
+
+  // While busy, the first Ctrl+C aborts; the second also exits.
+  const app2 = fakeApp({ busy: true });
+  const t2 = makeTui(app2);
+  t2.tui._handleData('\x03');
+  assert.equal(app2.aborted, 1);
+  assert.equal(t2.tui.stopped, false);
+  t2.tui._handleData('\x03');
+  assert.equal(t2.tui.stopped, true);
+  assert.equal(app2.disposed, true);
+  assert.equal(app2.aborted, 2);
+});
+
+test('PageUp/PageDown scroll the log and clamp within bounds', async () => {
+  const app = fakeApp();
+  const { tui } = makeTui(app);
+  tui.logHeight = 10;
+  tui._lastTotalLines = 35;
+  tui._handleData('\x1b[5~');
+  assert.equal(tui.scrollOffset, 8);
+  tui._handleData('\x1b[5~');
+  assert.equal(tui.scrollOffset, 16);
+  tui._handleData('\x1b[6~');
+  assert.equal(tui.scrollOffset, 8);
+  tui._handleData('\x1b[6~');
+  assert.equal(tui.scrollOffset, 0);
+  tui._handleData('\x1b[6~');
+  assert.equal(tui.scrollOffset, 0);
+  tui.shutdown();
+});
+
+test('render draws header, log entries, input box and status without color', () => {
+  const app = fakeApp({
+    entries: [
+      { id: 1, type: 'info', kind: 'banner', text: 'amubuff v0.1.0 — モックモード' },
+      { id: 2, type: 'user', text: 'hello' },
+      { id: 3, type: 'assistant', text: 'こんにちは世界', done: true },
+      { id: 4, type: 'tool', name: 'write', summary: 'out.txt', result: 'Wrote out.txt', status: 'done', preview: { title: 'write out.txt', diff: '-a\n+b' } },
+    ],
+    session: { messages: [{ role: 'user', content: 'hello' }], todos: [{ content: 'task', status: 'in_progress', priority: 'high' }], usage: {}, model: 'mock-model' },
+  });
+  const { tui, out } = makeTui(app);
+  tui.input = 'draft';
+  tui.cursor = 5;
+  tui.render();
+  const raw = out.join('');
+  assert.ok(raw.includes('\x1b[?2026h'), 'uses synchronized output');
+  const plain = stripAnsi(raw);
+  assert.match(plain, /amubuff/);
+  assert.match(plain, /mock-model/);
+  assert.match(plain, /1\.80k/, 'formatted token count in header');
+  assert.match(plain, /入力/);
+  assert.match(plain, /draft/);
+  assert.match(plain, /待機中/);
+  assert.match(plain, /こんにちは世界/);
+  assert.match(plain, /Wrote out\.txt/);
+  // Rendered lines must not exceed terminal width (ignore escape sequences).
+  for (const line of plain.split(/\r?\n/)) {
+    assert.ok(displayWidth(line) <= 80 + 1, `line too wide (${displayWidth(line)}): ${line}`);
+  }
+  tui.shutdown();
+});
