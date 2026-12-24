@@ -338,7 +338,15 @@ class Channels {
         if (data && data.ok && Array.isArray(data.result)) {
           updates = data.result;
         } else if (!state.stopped) {
-          this.log(`[channels] telegram getUpdates failed: ${(data && data.description) || (res && res.status)}`);
+          const code = (data && data.error_code) || (res && res.status);
+          if (code === 409) {
+            // Another process is long-polling the same bot token. Usually a
+            // leftover daemon: say so plainly and back off harder.
+            this.log('[channels] telegram getUpdates conflict (409): 別のプロセスが同じボットをpollingしています。古いデーモンが残っていないか amubuff daemon status で確認してください');
+            state.conflict = true;
+          } else {
+            this.log(`[channels] telegram getUpdates failed (${code}): ${(data && data.description) || ''}`.trim());
+          }
         }
       } catch (err) {
         if (state.stopped) break;
@@ -346,7 +354,11 @@ class Channels {
       }
       if (state.stopped) break;
       if (updates === null) {
-        await sleep(retryDelayMs);
+        const waitMs = state.conflict ? Math.max(retryDelayMs * 5, 5000) : retryDelayMs;
+        for (let waited = 0; waited < waitMs && !state.stopped; waited += 100) {
+          await sleep(Math.min(100, waitMs - waited));
+        }
+        state.conflict = false;
         continue;
       }
       for (const update of updates) {

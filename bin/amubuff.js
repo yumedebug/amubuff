@@ -156,7 +156,7 @@ async function handleSubcommand(argv) {
   }
 
   if (cmd === 'daemon' || cmd === 'cron' || cmd === 'queue') {
-    const { Daemon, TaskQueue, daemonPaths, startDaemonProcess, stopDaemon, daemonStatus } = require('../src/daemon');
+    const { Daemon, TaskQueue, daemonPaths, startDaemonProcess, stopDaemonProcess, resolveDaemon } = require('../src/daemon');
     const home = process.env.AMUBUFF_HOME || path.join(os.homedir(), '.config', 'amubuff');
     const paths = daemonPaths(home);
 
@@ -195,19 +195,25 @@ async function handleSubcommand(argv) {
     }
 
     // daemon
+    const daemonPort = Number(process.env.AMUBUFF_DAEMON_PORT || 18790);
     if (sub === 'status') {
-      const st = daemonStatus({ home });
-      process.stdout.write(st.running ? `稼働中 (pid ${st.pid})\n` : '停止中\n');
+      const st = await resolveDaemon({ home, port: daemonPort });
+      process.stdout.write(st.running ? `稼働中 (pid ${st.pids.join(', ')})\n` : '停止中\n');
       return true;
     }
     if (sub === 'stop') {
-      const res = stopDaemon({ home });
-      process.stdout.write(res && res.stopped ? '停止しました\n' : '稼働中のデーモンはありません\n');
+      const res = await stopDaemonProcess({ home, port: daemonPort });
+      if (res.stopped) process.stdout.write(`停止しました (pid ${res.pids.join(', ')})\n`);
+      else if (res.error === 'not running') process.stdout.write('稼働中のデーモンはありません\n');
+      else { process.stdout.write(`${res.error}\n`); process.exitCode = 1; }
       return true;
     }
     if (sub === 'start') {
-      const res = startDaemonProcess({ home, cwd, binPath: __filename });
-      process.stdout.write(`デーモン起動 (pid ${res.pid})。UI: http://127.0.0.1:${process.env.AMUBUFF_DAEMON_PORT || 18790}/\n`);
+      const res = await startDaemonProcess({ home, cwd, binPath: __filename, port: daemonPort });
+      if (!res.ok) throw new Error(`デーモン起動失敗: ${res.error}`);
+      process.stdout.write(res.alreadyRunning
+        ? `既に稼働中です (pid ${res.pid})。UI: http://127.0.0.1:${daemonPort}/\n`
+        : `デーモン起動 (pid ${res.pid})。UI: http://127.0.0.1:${daemonPort}/\n`);
       return true;
     }
     if (sub === 'run') {

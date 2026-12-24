@@ -23,7 +23,7 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const DEFAULT_PORT = 18790;
 const DEFAULT_HOST = '127.0.0.1';
@@ -462,18 +462,25 @@ class Daemon {
         if (!res.headersSent) this._sendJson(res, 500, { ok: false, error: 'internal error' });
       });
     });
-    await new Promise((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(port, host, resolve);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        this.server.once('error', reject);
+        this.server.listen(port, host, resolve);
+      });
+    } catch (err) {
+      this.server = null;
+      if (err && err.code === 'EADDRINUSE') {
+        const owner = findPortOwnerPid(port);
+        throw new Error(`ポート ${host}:${port} は既に使用中です${owner ? ` (pid ${owner})` : ''}。既存のデーモンが稼働している可能性があります。amubuff daemon status / stop で確認してください`);
+      }
+      throw err;
+    }
     const address = this.server.address();
     this.port = address && typeof address === 'object' ? address.port : port;
     this.host = host;
     this.startedAt = this.nowDate();
 
-    try {
-      fs.writeFileSync(this.paths.pidFile, String(process.pid), 'utf8');
-    } catch { /* pidfile is best-effort */ }
+    try { writePidFile(this.paths, process.pid); } catch { /* pidfile is best-effort */ }
 
     // Inbox: fs.watch for immediacy plus a periodic scan as a safety net
     // (watch events are unreliable on some filesystems).
@@ -530,10 +537,7 @@ class Daemon {
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
       await new Promise((resolve) => server.close(() => resolve()));
     }
-    try {
-      const pid = Number(fs.readFileSync(this.paths.pidFile, 'utf8').trim());
-      if (pid === process.pid) fs.unlinkSync(this.paths.pidFile);
-    } catch { /* ignore */ }
+    removePidFileIfMatches(this.paths, process.pid);
     this.log('[daemon] stopped');
   }
 
@@ -872,27 +876,23 @@ class Daemon {
 // Process management
 // ---------------------------------------------------------------------------
 
-function startDaemonProcess({ home, cwd, binPath } = {}) {
-  const paths = daemonPaths(home);
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return Boolean(err && err.code === 'EPERM'); }
+}
+
+function writePidFile(paths, pid) {
   fs.mkdirSync(paths.dir, { recursive: true });
-  fs.mkdirSync(paths.inboxDir, { recursive: true });
-  fs.mkdirSync(paths.workspaceDir, { recursive: true });
-  const bin = binPath || path.join(__dirname, '..', 'bin', 'amubuff.js');
-  const logFd = fs.openSync(paths.logFile, 'a');
-  let child;
+  const tmp = `${paths.pidFile}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, String(pid) + '\n', 'utf8');
+  fs.renameSync(tmp, paths.pidFile);
+}
+
+function removePidFileIfMatches(paths, pid) {
   try {
-    child = spawn(process.execPath, [bin, 'daemon', 'run'], {
-      cwd: cwd || process.cwd(),
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      env: { ...process.env, AMUBUFF_HOME: paths.dir },
-    });
-  } finally {
-    fs.closeSync(logFd);
-  }
-  child.unref();
-  fs.writeFileSync(paths.pidFile, String(child.pid), 'utf8');
-  return { ok: true, pid: child.pid, paths };
+    if (readPid(paths) === pid) fs.unlinkSync(paths.pidFile);
+  } catch { /* ignore */ }
 }
 
 function readPid(paths) {
@@ -904,34 +904,269 @@ function readPid(paths) {
   }
 }
 
-function daemonStatus({ home } = {}) {
-  const paths = daemonPaths(home);
-  const pid = readPid(paths);
-  if (!pid) return { running: false, pid: null };
+// Command line of a pid on Linux, '' when unavailable.
+function processCmdline(pid) {
   try {
-    process.kill(pid, 0);
-    return { running: true, pid };
-  } catch (err) {
-    if (err && err.code === 'EPERM') return { running: true, pid };
-    return { running: false, pid };
-  }
+    return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+  } catch { return ''; }
 }
 
-function stopDaemon({ home } = {}) {
-  const paths = daemonPaths(home);
-  const pid = readPid(paths);
-  if (!pid) return { ok: false, error: 'not running', pid: null };
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch (err) {
-    if (err && err.code === 'ESRCH') {
-      try { fs.unlinkSync(paths.pidFile); } catch { /* ignore */ }
-      return { ok: false, error: 'not running', pid };
-    }
-    return { ok: false, error: err && err.message ? err.message : String(err), pid };
+function looksLikeDaemon(pid) {
+  const cmd = processCmdline(pid);
+  if (!cmd) return null; // cannot tell (non-Linux / raced exit)
+  return /amubuff/.test(cmd) && /\bdaemon\b/.test(cmd) && /\brun\b/.test(cmd);
+}
+
+// Pids of amubuff daemon processes found by scanning /proc (Linux).
+function findDaemonPids() {
+  const pids = [];
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch { return pids; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    if (looksLikeDaemon(pid)) pids.push(pid);
   }
-  try { fs.unlinkSync(paths.pidFile); } catch { /* ignore */ }
-  return { ok: true, pid };
+  return pids;
+}
+
+// Pid listening on a TCP port, via /proc/net/tcp{,6} + fd scan, then ss.
+function findPortOwnerPid(port) {
+  if (!port) return null;
+  const hexPort = Number(port).toString(16).toUpperCase().padStart(4, '0');
+  const inodes = new Set();
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n').slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 10) continue;
+      const local = cols[1] || '';
+      const state = cols[3];
+      if (state === '0A' && local.endsWith(':' + hexPort)) inodes.add(cols[9]);
+    }
+  }
+  if (inodes.size) {
+    let entries = [];
+    try { entries = fs.readdirSync('/proc'); } catch { /* ignore */ }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      let fds = [];
+      try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { continue; }
+      for (const fd of fds) {
+        let target = '';
+        try { target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+        const m = /^socket:\[(\d+)\]$/.exec(target);
+        if (m && inodes.has(m[1])) return pid;
+      }
+    }
+  }
+  try {
+    const out = execFileSync('ss', ['-ltnp'], { encoding: 'utf8', timeout: 3000 });
+    for (const line of out.split('\n')) {
+      if (!line.includes(':' + port)) continue;
+      const m = /pid=(\d+)/.exec(line);
+      if (m) return Number(m[1]);
+    }
+  } catch { /* ss unavailable */ }
+  return null;
+}
+
+function probeDaemon({ port = DEFAULT_PORT, host = DEFAULT_HOST, timeoutMs = 800 } = {}) {
+  return new Promise((resolve) => {
+    const req = http.get({ host, port, path: '/status', timeout: timeoutMs }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          resolve(data && data.ok && data.running ? data : null);
+        } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// Resolve the real daemon state: pidfile, /status probe, port owner and
+// process scan are cross-checked so a stale/overwritten pidfile cannot hide
+// a live daemon (the old bug: start overwrote the pidfile, the new child
+// died on EADDRINUSE, and status/stop then missed the surviving daemon).
+async function resolveDaemon({ home, port = DEFAULT_PORT, host = DEFAULT_HOST } = {}) {
+  const paths = daemonPaths(home);
+  const pidFromFile = readPid(paths);
+  const probed = port ? await probeDaemon({ port, host }) : null;
+  const portOwner = port ? findPortOwnerPid(port) : null;
+  const scanned = findDaemonPids();
+
+  const candidates = new Set();
+  if (probed && probed.pid) candidates.add(probed.pid);
+  if (portOwner && looksLikeDaemon(portOwner) !== false) candidates.add(portOwner);
+  for (const pid of scanned) candidates.add(pid);
+  if (pidFromFile && isAlive(pidFromFile) && looksLikeDaemon(pidFromFile) !== false) {
+    // Only trust the pidfile alone when nothing else contradicts it; a live
+    // pid whose cmdline is clearly not a daemon is pid reuse, not a daemon.
+    if (looksLikeDaemon(pidFromFile) || (!probed && !portOwner && scanned.length === 0)) {
+      candidates.add(pidFromFile);
+    }
+  }
+  const pids = [...candidates].filter((pid) => pid !== process.pid && isAlive(pid));
+
+  if (pids.length) {
+    const pid = (probed && pids.includes(probed.pid)) ? probed.pid : pids[0];
+    if (pidFromFile !== pid) {
+      try { writePidFile(paths, pid); } catch { /* best-effort */ }
+    }
+    return { running: true, pid, pids, paths, probed, portOwner };
+  }
+  // Nobody home: drop a stale pidfile so it cannot mislead later.
+  if (pidFromFile && !isAlive(pidFromFile)) removePidFileIfMatches(paths, pidFromFile);
+  return { running: false, pid: null, pids: [], paths, probed, portOwner };
+}
+
+// Synchronous status for existing callers: pidfile + port owner + /proc scan
+// (no HTTP probe). Repairs the pidfile when it points at the wrong pid.
+function daemonStatus({ home, port = DEFAULT_PORT } = {}) {
+  const paths = daemonPaths(home);
+  const pidFromFile = readPid(paths);
+  const portOwner = port ? findPortOwnerPid(port) : null;
+  const scanned = findDaemonPids();
+  const candidates = new Set();
+  if (portOwner && looksLikeDaemon(portOwner) !== false) candidates.add(portOwner);
+  for (const pid of scanned) candidates.add(pid);
+  if (pidFromFile && isAlive(pidFromFile)
+      && (looksLikeDaemon(pidFromFile) || (!portOwner && scanned.length === 0))) {
+    candidates.add(pidFromFile);
+  }
+  const pids = [...candidates].filter((pid) => pid !== process.pid && isAlive(pid));
+  if (pids.length) {
+    const pid = pids[0];
+    if (pidFromFile !== pid) {
+      try { writePidFile(paths, pid); } catch { /* best-effort */ }
+    }
+    return { running: true, pid, pids };
+  }
+  if (pidFromFile && !isAlive(pidFromFile)) removePidFileIfMatches(paths, pidFromFile);
+  return { running: false, pid: null, pids: [] };
+}
+
+async function startDaemonProcess({ home, cwd, binPath, port = DEFAULT_PORT, host = DEFAULT_HOST, waitMs = 6000 } = {}) {
+  const paths = daemonPaths(home);
+  fs.mkdirSync(paths.dir, { recursive: true });
+  fs.mkdirSync(paths.inboxDir, { recursive: true });
+  fs.mkdirSync(paths.workspaceDir, { recursive: true });
+
+  const existing = await resolveDaemon({ home, port, host });
+  if (existing.running) {
+    return { ok: true, alreadyRunning: true, pid: existing.pid, pids: existing.pids, paths };
+  }
+  if (existing.portOwner && isAlive(existing.portOwner)) {
+    return {
+      ok: false, pid: null, paths,
+      error: `ポート ${host}:${port} は別のプロセス (pid ${existing.portOwner}) が使用中です`,
+    };
+  }
+
+  const bin = binPath || path.join(__dirname, '..', 'bin', 'amubuff.js');
+  const logFd = fs.openSync(paths.logFile, 'a');
+  let child;
+  try {
+    child = spawn(process.execPath, [bin, 'daemon', 'run'], {
+      cwd: cwd || process.cwd(),
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+      env: { ...process.env, AMUBUFF_HOME: paths.dir, AMUBUFF_DAEMON_PORT: String(port) },
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+  let childExited = null;
+  child.once('exit', (code, signal) => { childExited = { code, signal }; });
+  child.once('error', (err) => { childExited = { code: null, signal: null, error: err }; });
+  child.unref();
+
+  // Only claim success once the child is actually serving /status.
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    if (childExited) break;
+    const probed = port ? await probeDaemon({ port, host }) : null;
+    if (probed && probed.pid === child.pid) {
+      try { writePidFile(paths, child.pid); } catch { /* best-effort */ }
+      return { ok: true, alreadyRunning: false, pid: child.pid, paths };
+    }
+    if (!isAlive(child.pid)) break;
+    await sleepMs(150);
+  }
+
+  // Failed: clean up so no stale pidfile / half-dead child is left behind.
+  if (isAlive(child.pid)) {
+    try { process.kill(child.pid, 'SIGTERM'); } catch { /* ignore */ }
+  }
+  removePidFileIfMatches(paths, child.pid);
+  let logTail = '';
+  try {
+    logTail = fs.readFileSync(paths.logFile, 'utf8').trim().split('\n').slice(-3).join('\n');
+  } catch { /* ignore */ }
+  const reason = childExited && childExited.error
+    ? childExited.error.message
+    : `デーモンが起動確認できませんでした${childExited ? ` (exit ${childExited.code ?? childExited.signal})` : ''}`;
+  return { ok: false, pid: null, paths, error: logTail ? `${reason}\n${logTail}` : reason };
+}
+
+async function stopDaemonProcess({ home, port = DEFAULT_PORT, host = DEFAULT_HOST, waitMs = 5000 } = {}) {
+  const paths = daemonPaths(home);
+  const state = await resolveDaemon({ home, port, host });
+  if (!state.running) {
+    const pidFromFile = readPid(paths);
+    if (pidFromFile && !isAlive(pidFromFile)) removePidFileIfMatches(paths, pidFromFile);
+    return { ok: false, stopped: false, error: 'not running', pid: null, pids: [] };
+  }
+  const pids = state.pids;
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+  }
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline && pids.some((pid) => isAlive(pid))) {
+    await sleepMs(100);
+  }
+  const survivors = pids.filter((pid) => isAlive(pid));
+  for (const pid of survivors) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  if (survivors.length) {
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline && survivors.some((pid) => isAlive(pid))) {
+      await sleepMs(100);
+    }
+  }
+  for (const pid of pids) removePidFileIfMatches(paths, pid);
+  const stillAlive = pids.filter((pid) => isAlive(pid));
+  return {
+    ok: stillAlive.length === 0,
+    stopped: stillAlive.length === 0,
+    pid: state.pid,
+    pids,
+    error: stillAlive.length ? `停止できませんでした (pid ${stillAlive.join(', ')})` : undefined,
+  };
+}
+
+// Synchronous stop kept for existing callers; signals every verified daemon
+// pid (pidfile + port owner + process scan), not just the pidfile pid.
+function stopDaemon({ home, port = DEFAULT_PORT } = {}) {
+  const paths = daemonPaths(home);
+  const state = daemonStatus({ home, port });
+  if (!state.running) return { ok: false, stopped: false, error: 'not running', pid: null, pids: [] };
+  for (const pid of state.pids) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+    removePidFileIfMatches(paths, pid);
+  }
+  return { ok: true, stopped: true, pid: state.pid, pids: state.pids };
 }
 
 module.exports = {
@@ -943,7 +1178,12 @@ module.exports = {
   controlUiHtml,
   startDaemonProcess,
   stopDaemon,
+  stopDaemonProcess,
   daemonStatus,
+  resolveDaemon,
+  probeDaemon,
+  findPortOwnerPid,
+  findDaemonPids,
   DEFAULT_PORT,
   DEFAULT_HOST,
 };

@@ -243,6 +243,35 @@ test('telegram polling honours allowFrom, advances offset and stops', async () =
   assert.equal(await ch.stopTelegramPolling(), false);
 });
 
+test('telegram polling logs 409 conflict clearly', async () => {
+  const logs = [];
+  let call = 0;
+  const fetchImpl = async (url, options) => {
+    call++;
+    if (call === 1) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' }),
+      };
+    }
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  };
+  const ch = new Channels({
+    config: { telegram: { token: 'tok' } },
+    onMessage: async () => {},
+    fetchImpl,
+    log: (m) => logs.push(m),
+  });
+  const polling = ch.startTelegramPolling({ timeoutSec: 1, retryDelayMs: 1 });
+  for (let i = 0; i < 200 && logs.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(logs.some((l) => l.includes('409') && l.includes('別のプロセス')), logs.join('\n'));
+  assert.equal(await ch.stopTelegramPolling(), true);
+  await polling;
+});
+
 test('telegram polling without a token is a no-op', async () => {
   const ch = new Channels();
   assert.equal(await ch.startTelegramPolling(), false);

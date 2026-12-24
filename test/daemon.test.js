@@ -18,7 +18,9 @@ const {
   controlUiHtml,
   startDaemonProcess,
   stopDaemon,
+  stopDaemonProcess,
   daemonStatus,
+  resolveDaemon,
 } = require('../src/daemon');
 const { Channels } = require('../src/channels');
 const { withTmpDir, writeFile, waitFor } = require('./helpers');
@@ -408,21 +410,70 @@ test('controlUiHtml is self-contained and talks to the API', () => {
 
 test('startDaemonProcess / daemonStatus / stopDaemon with a fake bin', withTmpDir(async (dir) => {
   const home = path.join(dir, 'home');
-  assert.deepEqual(daemonStatus({ home }), { running: false, pid: null });
-  assert.equal(stopDaemon({ home }).ok, false);
+  const port = 18991;
+  assert.equal(daemonStatus({ home, port }).running, false);
+  assert.equal(stopDaemon({ home, port }).ok, false);
 
-  // Fake bin: ignores `daemon run` args and just stays alive.
-  const binPath = writeFile(dir, 'fake-bin.js', 'setInterval(() => {}, 1000);\n');
-  const started = startDaemonProcess({ home, cwd: dir, binPath });
+  // Fake bin: serves /status like the real daemon, on AMUBUFF_DAEMON_PORT.
+  const binPath = writeFile(dir, 'fake-bin.js', `
+    const http = require('http');
+    http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, running: true, pid: process.pid }));
+    }).listen(Number(process.env.AMUBUFF_DAEMON_PORT), '127.0.0.1');
+  `);
+  const started = await startDaemonProcess({ home, cwd: dir, binPath, port });
   assert.equal(started.ok, true);
+  assert.equal(started.alreadyRunning, false);
   assert.ok(started.pid > 0);
   try {
-    assert.deepEqual(daemonStatus({ home }), { running: true, pid: started.pid });
-    assert.equal(fs.readFileSync(daemonPaths(home).pidFile, 'utf8'), String(started.pid));
+    assert.equal(daemonStatus({ home, port }).running, true);
+    assert.equal(daemonStatus({ home, port }).pid, started.pid);
+    assert.equal(fs.readFileSync(daemonPaths(home).pidFile, 'utf8').trim(), String(started.pid));
+
+    // Second start must not spawn a duplicate.
+    const again = await startDaemonProcess({ home, cwd: dir, binPath, port });
+    assert.equal(again.ok, true);
+    assert.equal(again.alreadyRunning, true);
+    assert.equal(again.pid, started.pid);
+
+    // Stale/overwritten pidfile must not hide the live daemon: status and
+    // resolve find it via the port and repair the pidfile.
+    fs.writeFileSync(daemonPaths(home).pidFile, '999999\n');
+    const resolved = await resolveDaemon({ home, port });
+    assert.equal(resolved.running, true);
+    assert.equal(resolved.pid, started.pid);
+    assert.equal(fs.readFileSync(daemonPaths(home).pidFile, 'utf8').trim(), String(started.pid));
+    fs.writeFileSync(daemonPaths(home).pidFile, '999999\n');
+    assert.equal(daemonStatus({ home, port }).pid, started.pid);
   } finally {
-    const stopped = stopDaemon({ home });
+    const stopped = await stopDaemonProcess({ home, port });
     assert.equal(stopped.ok, true);
-    assert.equal(stopped.pid, started.pid);
+    assert.equal(stopped.stopped, true);
+    assert.deepEqual(stopped.pids, [started.pid]);
   }
-  await waitFor(() => !daemonStatus({ home }).running, { label: 'daemon stopped' });
+  await waitFor(() => !daemonStatus({ home, port }).running, { label: 'daemon stopped' });
+  assert.equal(fs.existsSync(daemonPaths(home).pidFile), false);
+}));
+
+test('startDaemonProcess reports failure and cleans up when the child exits', withTmpDir(async (dir) => {
+  const home = path.join(dir, 'home');
+  const port = 18992;
+  const binPath = writeFile(dir, 'dying-bin.js', "console.error('boom: no api key'); process.exit(1);\n");
+  const res = await startDaemonProcess({ home, cwd: dir, binPath, port, waitMs: 3000 });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /boom: no api key/);
+  assert.equal(fs.existsSync(daemonPaths(home).pidFile), false);
+  assert.equal(daemonStatus({ home, port }).running, false);
+}));
+
+test('stale pidfile is removed by status/stop', withTmpDir(async (dir) => {
+  const home = path.join(dir, 'home');
+  const port = 18993;
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(daemonPaths(home).pidFile, '999999\n');
+  assert.equal(daemonStatus({ home, port }).running, false);
+  assert.equal(fs.existsSync(daemonPaths(home).pidFile), false);
+  const stopped = await stopDaemonProcess({ home, port });
+  assert.equal(stopped.stopped, false);
 }));

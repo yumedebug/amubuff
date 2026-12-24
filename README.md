@@ -448,6 +448,11 @@ amubuff daemon run       # フォアグラウンド（systemd等向け）
 - デーモン経由の書き込み・bashは既定で拒否されます。許可するには `AMUBUFF_DAEMON_AUTO_APPROVE=1`
   （またはプロファイルの `autoApprove: true`）。信頼できる環境でのみ有効化してください
 - データ置き場は `AMUBUFF_HOME`（既定 `~/.config/amubuff`）
+- `daemon start` は既に稼働中なら二重起動せず「既に稼働中です」と表示し、起動後は `/status` で実際に
+  応答するか確認してから成功を表示します（失敗時はログ末尾を出してpidファイルを残しません）。
+  `daemon status` / `stop` はpidファイルだけでなくポートの所有プロセスと実プロセスも確認するので、
+  pidファイルが古くても稼働中のデーモンを見失いません。環境変数を変えたら `daemon stop` → `daemon start`
+  で入れ替えてください（古いデーモンがTelegram pollingを掴んだままになります）
 
 ### チャネル連携（Telegram / Discord / Slack / LINE）
 
