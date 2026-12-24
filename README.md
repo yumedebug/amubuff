@@ -1,5 +1,94 @@
 # amubuff
 
+## コマンドで使う（OpenCodeみたいにどこでも `amubuff`）
+
+### 1. インストール
+
+```bash
+git clone https://github.com/yumedebug/amubuff.git
+cd amubuff
+npm link
+```
+
+`npm link` すると、このフォルダの `bin/amubuff.js` がグローバルコマンド `amubuff` として登録されます。
+以降はどのフォルダでも `amubuff` と打つだけで起動できます（作業フォルダは起動した場所になります）。
+
+確認:
+
+```bash
+which amubuff
+amubuff --version
+amubuff --help
+```
+
+### 2. APIキーを設定する（毎回打たなくて済む形）
+
+bash の場合、`~/.bashrc` の末尾に追記:
+
+```bash
+export AMUBUFF_API_KEY=自分のAPIキー
+export AMUBUFF_BASE_URL=https://api.tokenrouter.com/v1
+export AMUBUFF_MODEL=deepseek/deepseek-v4.1-flash-1214-free
+```
+
+反映:
+
+```bash
+source ~/.bashrc
+```
+
+zsh の場合は `~/.zshrc`、fish の場合は `set -Ux AMUBUFF_API_KEY 自分のAPIキー` の形で設定してください。
+APIキーはコードやGitHubに書かず、環境変数だけで渡してください。
+
+Malibu を使う場合:
+
+```bash
+export AMUBUFF_API_KEY=自分のMalibuキー
+export AMUBUFF_BASE_URL=https://api.malibu.tech/v1
+export AMUBUFF_MODEL=glm-5.3-flash-uncensored
+```
+
+### 3. 起動
+
+```bash
+# 作業したいプロジェクトのフォルダで
+cd ~/my-project
+amubuff
+```
+
+よく使う起動オプション:
+
+```bash
+amubuff --mock              # APIキー不要のモックモード
+amubuff --continue          # 直前のセッションを再開
+amubuff --resume            # セッション一覧から再開
+amubuff -m モデルID          # モデルを指定して起動
+amubuff -p "テストを直して"   # 1回だけ実行して終了
+amubuff --plain             # TUIなしのプレーンモード
+```
+
+### 4. アップデート
+
+```bash
+cd amubuffをcloneしたフォルダ
+git pull
+```
+
+`npm link` 済みなら、pull するだけで `amubuff` コマンドの中身も新しくなります。
+
+### 5. アンインストール
+
+```bash
+npm unlink -g amubuff
+```
+
+### トラブル時
+
+- `amubuff: command not found` → `npm link` をやり直す。npm のグローバルbinが PATH に入っているか `npm bin -g` で確認
+- モデルが見つからない（404）→ `AMUBUFF_MODEL` は `deepseek/` のような接頭辞まで含めた正式IDにする。山括弧 `<>` は付けない
+- 認証エラー（401/403）→ APIキーと、キー側のIP許可リストを確認
+
+
 ゼロ依存・ビルド不要の Node.js 製ターミナル TUI コーディングエージェントです。
 OpenAI 互換の Chat Completions API（TokenRouter / Malibu / その他の互換エンドポイント）で動作します。
 
