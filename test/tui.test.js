@@ -219,7 +219,7 @@ test('typing, editing keys, submit, history and permission keys', () => {
   assert.equal(tui.input, '');
 
   // Backspace at line start joins lines; kill-word and kill-line work.
-  tui._handleData('abc def\x17');
+  tui._handleData('abc def\x1b\x7f'); // Alt+Backspace kills a word (Ctrl+W now closes a tab)
   assert.equal(tui.input, 'abc ');
   tui._handleData('ghi\x01\x0b');
   assert.equal(tui.input, '');
@@ -337,8 +337,8 @@ test('mouse wheel scrolls the log and mouse mode is enabled/restored', async () 
   // SGR mouse reports: 64 = wheel up, 65 = wheel down (3 lines per notch).
   assert.deepEqual(tui._matchEscape('\x1b[<64;10;5M'), { len: 11, action: 'wheelup' });
   assert.deepEqual(tui._matchEscape('\x1b[<65;10;5M'), { len: 11, action: 'wheeldown' });
-  // Clicks and horizontal wheel are consumed and ignored.
-  assert.deepEqual(tui._matchEscape('\x1b[<0;10;5M'), { len: 10, action: null });
+  // Left click is reported (tab bar / picker); horizontal wheel is ignored.
+  assert.deepEqual(tui._matchEscape('\x1b[<0;10;5M'), { len: 10, action: 'click' });
   assert.deepEqual(tui._matchEscape('\x1b[<66;10;5M'), { len: 11, action: null });
 
   tui._handleData('\x1b[<64;10;5M');
@@ -370,4 +370,157 @@ test('mouse wheel scrolls the log and mouse mode is enabled/restored', async () 
   const raw = out.join('');
   assert.ok(raw.includes('\x1b[?1006l'));
   assert.ok(raw.includes('\x1b[?1000l'));
+});
+
+test('model picker: search filter, arrows, wheel, enter, esc, click', () => {
+  const app = fakeApp();
+  app.setModel = (id) => { app.chosenModel = id; app.config.model = id; return true; };
+  const { tui, out } = makeTui(app);
+  tui.openModelPicker([
+    { id: 'deepseek/deepseek-v4.1-flash-1214-free', contextLength: 128000 },
+    { id: 'openai/gpt-4o-mini', contextLength: 128000 },
+    { id: 'mock-model', contextLength: 32000 },
+    { id: 'qwen/qwen3.5-9b' },
+  ]);
+  // Current model (mock-model) is preselected and marked.
+  assert.equal(tui.picker.index, 2);
+  tui.render();
+  let plain = stripAnsi(out.join(''));
+  assert.match(plain, /モデルを選択/);
+  assert.match(plain, /● mock-model/);
+  assert.match(plain, /検索:/);
+
+  // Typing filters case-insensitively; selection resets to first match.
+  tui._handleData('DEEP');
+  assert.equal(tui._pickerFiltered().length, 1);
+  assert.equal(tui.picker.index, 0);
+  tui._handleData('\x7f\x7f\x7f\x7f');
+  assert.equal(tui._pickerFiltered().length, 4);
+
+  // Arrows and wheel move the selection, clamped.
+  tui._handleData('\x1b[A');
+  assert.equal(tui.picker.index, 0);
+  tui._handleData('\x1b[B');
+  assert.equal(tui.picker.index, 1);
+  tui._handleData('\x1b[<65;10;5M');
+  assert.equal(tui.picker.index, 2);
+  tui._handleData('\x1b[<64;10;5M');
+  assert.equal(tui.picker.index, 1);
+
+  // Enter confirms through app.setModel and closes the picker.
+  tui._handleData('\r');
+  assert.equal(tui.picker, null);
+  assert.equal(app.chosenModel, 'openai/gpt-4o-mini');
+
+  // Esc cancels without changing the model.
+  tui.openModelPicker([{ id: 'a/one' }, { id: 'b/two' }]);
+  tui._performAction('escape');
+  assert.equal(tui.picker, null);
+  assert.equal(app.chosenModel, 'openai/gpt-4o-mini');
+
+  // Clicking a row confirms it.
+  tui.openModelPicker([{ id: 'a/one' }, { id: 'b/two' }, { id: 'c/three' }]);
+  tui.render();
+  const g = tui._pickerGeom;
+  assert.ok(g && g.visibleCount === 3);
+  tui._handleData(`\x1b[<0;${g.left + 2};${g.listTop + 2}M`);
+  assert.equal(tui.picker, null);
+  assert.equal(app.chosenModel, 'c/three');
+  tui.shutdown();
+});
+
+test('session tabs: Ctrl+T/W, Alt+number, Ctrl+Tab, click, per-tab input', () => {
+  const app = fakeApp();
+  // Minimal tab implementation mirroring App's contract.
+  app.tabs = [{ id: 1, session: app.session, entries: app.entries, inputState: null }];
+  app.activeTabIndex = 0;
+  Object.defineProperty(app, 'activeTab', { get() { return this.tabs[this.activeTabIndex]; } });
+  app.tabList = function () {
+    return this.tabs.map((t, i) => ({ index: i, id: t.id, title: 'セッション ' + t.id, active: i === this.activeTabIndex, running: false }));
+  };
+  app.switchTab = function (index) {
+    const n = this.tabs.length;
+    const target = ((index % n) + n) % n;
+    if (target === this.activeTabIndex) return false;
+    this.activeTabIndex = target;
+    this.entries = this.activeTab.entries;
+    return true;
+  };
+  app.newTab = function () {
+    const tab = { id: this.tabs.length + 1, session: { messages: [] }, entries: [], inputState: null };
+    this.tabs.push(tab);
+    this.switchTab(this.tabs.length - 1);
+    return tab;
+  };
+  app.closeTab = function () {
+    if (this.tabs.length <= 1) return false;
+    this.tabs.splice(this.activeTabIndex, 1);
+    this.activeTabIndex = Math.min(this.activeTabIndex, this.tabs.length - 1);
+    this.entries = this.activeTab.entries;
+    return true;
+  };
+  const { tui, out } = makeTui(app);
+
+  tui._handleData('draft one');
+  tui._handleData('\x14'); // Ctrl+T
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.activeTabIndex, 1);
+  assert.equal(tui.input, '');
+  tui._handleData('draft two');
+
+  // Alt+1 back to first tab: its draft is restored.
+  tui._handleData('\x1b1');
+  assert.equal(app.activeTabIndex, 0);
+  assert.equal(tui.input, 'draft one');
+
+  // Ctrl+Tab (kitty) and Ctrl+Shift+Tab cycle.
+  tui._handleData('\x1b[9;5u');
+  assert.equal(app.activeTabIndex, 1);
+  assert.equal(tui.input, 'draft two');
+  tui._handleData('\x1b[9;6u');
+  assert.equal(app.activeTabIndex, 0);
+
+  // Tab bar renders and clicking a tab switches.
+  tui.render();
+  const plain = stripAnsi(out.join(''));
+  assert.match(plain, /1: セッション 1/);
+  assert.match(plain, /2: セッション 2/);
+  const region = tui._tabRegions.find((r) => r.index === 1);
+  assert.ok(region);
+  tui._handleData(`\x1b[<0;${region.x1 + 1};2M`);
+  assert.equal(app.activeTabIndex, 1);
+
+  // Ctrl+W closes the active tab; last tab cannot be closed.
+  tui._handleData('\x17');
+  assert.equal(app.tabs.length, 1);
+  assert.equal(app.activeTabIndex, 0);
+  tui._handleData('\x17');
+  assert.equal(app.tabs.length, 1);
+  tui.shutdown();
+});
+
+test('ASCII logo renders at startup size and shrinks on narrow terminals', () => {
+  const { logoLines } = require('../src/tui');
+  assert.equal(logoLines(80).length, 6);
+  assert.match(logoLines(80).join('\n'), /█████/);
+  assert.equal(logoLines(40).length, 2);
+  assert.deepEqual(logoLines(20), ['AMUBUFF']);
+  assert.deepEqual(logoLines(5), []);
+
+  const app = fakeApp({ entries: [{ id: 1, type: 'logo', kind: 'logo', text: 'AMUBUFF' }] });
+  const { tui, out, stdout } = makeTui(app);
+  tui.render();
+  assert.match(stripAnsi(out.join('')), /██████╗/);
+  // Narrow terminal: input box and status stay visible, no line overflows.
+  stdout.columns = 32;
+  stdout.rows = 12;
+  out.length = 0;
+  tui.render();
+  const plain = stripAnsi(out.join(''));
+  assert.match(plain, /入力/);
+  assert.match(plain, /待機中/);
+  for (const line of plain.split(/\r?\n/)) {
+    assert.ok(displayWidth(line) <= 33, `line too wide (${displayWidth(line)}): ${line}`);
+  }
+  tui.shutdown();
 });

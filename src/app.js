@@ -10,6 +10,19 @@ const { runUpdate } = require('./update');
 
 const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'update', 'plan', 'memory', 'skills', 'profile', 'export', 'exit', 'quit'];
 
+const LOGO_LINES = [
+  ' █████╗ ███╗   ███╗██╗   ██╗██████╗ ██╗   ██╗███████╗███████╗',
+  '██╔══██╗████╗ ████║██║   ██║██╔══██╗██║   ██║██╔════╝██╔════╝',
+  '███████║██╔████╔██║██║   ██║██████╔╝██║   ██║█████╗  █████╗  ',
+  '██╔══██║██║╚██╔╝██║██║   ██║██╔══██╗██║   ██║██╔══╝  ██╔══╝  ',
+  '██║  ██║██║ ╚═╝ ██║╚██████╔╝██████╔╝╚██████╔╝██║     ██║     ',
+  '╚═╝  ╚═╝╚═╝     ╚═╝ ╚═════╝ ╚═════╝  ╚═════╝ ╚═╝     ╚═╝     ',
+];
+const LOGO_SMALL = [
+  '▄▀█ █▀▄▀█ █ █ █▄▄ █ █ █▀▀ █▀▀',
+  '█▀█ █ ▀ █ █▄█ █▄█ █▄█ █▀  █▀ ',
+];
+
 const PRICE_SOURCE_LABELS = {
   env: '環境変数 AMUBUFF_*_PRICE',
   builtin: '組み込み概算',
@@ -51,10 +64,24 @@ class App {
     this.config = options.config;
     this.store = options.store;
     this.mcp = options.mcp || null;
-    this.session = options.session || this.store.create({ model: this.config.model });
-    if (!this.config.model && this.session.model) this.config.model = this.session.model;
-    if (this.config.model) this.session.model = this.config.model;
-    this.entries = [];
+    const initialSession = options.session || this.store.create({ model: this.config.model });
+    if (!this.config.model && initialSession.model) this.config.model = initialSession.model;
+    if (this.config.model) initialSession.model = this.config.model;
+    this._tabSeq = 0;
+    this.tabs = [this._makeTab(initialSession)];
+    this.activeTabIndex = 0;
+    this._runTab = null;
+    this._entriesOverride = null;
+    this.onModelPicker = null;
+    // entries/session delegate to the active tab so existing code keeps working.
+    Object.defineProperty(this, 'entries', {
+      get() { return this._entriesOverride || this.tabs[this.activeTabIndex].entries; },
+      set(v) { (this._entriesOverrideTab || this.tabs[this.activeTabIndex]).entries = v; },
+    });
+    Object.defineProperty(this, 'session', {
+      get() { return this.tabs[this.activeTabIndex].session; },
+      set(v) { this.tabs[this.activeTabIndex].session = v; },
+    });
     this.nextEntryId = 1;
     this.busy = false;
     this.commandBusy = false;
@@ -102,6 +129,8 @@ class App {
     });
     this.usage = { ...this.session.usage };
     this.cost = this.agent.calculateCost(this.session.usage);
+    this.tabs[0].usage = this.usage;
+    this.tabs[0].cost = this.cost;
     this._resumed = Boolean(options.resumed);
     this._resumedInfo = options.resumedInfo || null;
   }
@@ -126,6 +155,127 @@ class App {
     return this.busy || this.commandBusy;
   }
 
+  _makeTab(session) {
+    return {
+      id: ++this._tabSeq,
+      session,
+      entries: [],
+      usage: { ...(session.usage || {}) },
+      cost: null,
+      inputState: null,
+    };
+  }
+
+  get activeTab() {
+    return this.tabs[this.activeTabIndex];
+  }
+
+  tabTitle(tab) {
+    const t = tab || this.activeTab;
+    const title = (t.session && t.session.title) || '';
+    if (title) return title;
+    const firstUser = (t.entries || []).find((e) => e.type === 'user' && e.text);
+    if (firstUser) return String(firstUser.text).replace(/\s+/g, ' ').slice(0, 24);
+    return `セッション ${t.id}`;
+  }
+
+  tabList() {
+    return this.tabs.map((t, i) => ({
+      index: i,
+      id: t.id,
+      title: this.tabTitle(t),
+      active: i === this.activeTabIndex,
+      running: Boolean(this.busy && this._runTab === t),
+      sessionId: t.session && t.session.id,
+    }));
+  }
+
+  _syncActiveTabUsage() {
+    const t = this.activeTab;
+    if (t) {
+      t.usage = this.usage;
+      t.cost = this.cost;
+    }
+  }
+
+  switchTab(index) {
+    const n = this.tabs.length;
+    if (!n) return false;
+    const target = ((index % n) + n) % n;
+    if (target === this.activeTabIndex) return false;
+    this._syncActiveTabUsage();
+    this.activeTabIndex = target;
+    const tab = this.activeTab;
+    if (this.agent) {
+      this.agent.session = tab.session;
+      if (tab.session.model && tab.session.model !== this.config.model) {
+        try { this.agent.setModel(tab.session.model); } catch { /* keep current */ }
+      }
+    }
+    this.usage = tab.usage && Object.keys(tab.usage).length ? tab.usage : { ...tab.session.usage };
+    this.cost = tab.cost || (this.agent ? this.agent.calculateCost(tab.session.usage) : null);
+    this._notify();
+    return true;
+  }
+
+  nextTab() { return this.switchTab(this.activeTabIndex + 1); }
+  prevTab() { return this.switchTab(this.activeTabIndex - 1); }
+
+  newTab() {
+    this._syncActiveTabUsage();
+    const session = this.store.create({ model: this.config.model });
+    const tab = this._makeTab(session);
+    tab.entries.push({ id: this.nextEntryId++, type: 'logo', kind: 'logo', text: LOGO_LINES.join('\n') });
+    tab.entries.push({
+      id: this.nextEntryId++, type: 'info', kind: 'clear',
+      text: `新しいタブ（セッション: ${session.id}）。Ctrl+T 新規 / Ctrl+W 閉じる / Alt+1..9 切替`,
+    });
+    try { this.store.save(session); } catch { /* reported on next save */ }
+    this.tabs.push(tab);
+    this.switchTab(this.tabs.length - 1);
+    return tab;
+  }
+
+  closeTab(index = this.activeTabIndex) {
+    if (this.tabs.length <= 1) return false;
+    const tab = this.tabs[index];
+    if (!tab) return false;
+    if (this.busy && this._runTab === tab) return false;
+    const wasActive = index === this.activeTabIndex;
+    this.tabs.splice(index, 1);
+    if (wasActive) {
+      this.activeTabIndex = Math.min(index, this.tabs.length - 1);
+      const t = this.activeTab;
+      if (this.agent) this.agent.session = t.session;
+      this.usage = t.usage && Object.keys(t.usage).length ? t.usage : { ...t.session.usage };
+      this.cost = t.cost || (this.agent ? this.agent.calculateCost(t.session.usage) : null);
+    } else if (index < this.activeTabIndex) {
+      this.activeTabIndex--;
+    }
+    this._notify();
+    return true;
+  }
+
+  setModel(model) {
+    const clean = String(model || '').replace(/^[`'"]|[`'"]$/g, '').trim();
+    if (!clean) { this.addError('モデル名を指定してください: /model <model-id>'); return false; }
+    this.agent.setModel(clean);
+    this.session.model = clean;
+    const saved = saveModelSetting(this.config.cwd, clean);
+    try { this.store.save(this.session); } catch { /* reported elsewhere */ }
+    this.usage = { ...this.session.usage };
+    this.cost = this.agent.calculateCost(this.session.usage);
+    this._syncActiveTabUsage();
+    const price = this.agent._pricingFor(clean);
+    const lines = [`モデルを "${clean}" に変更しました。`];
+    lines.push(`コンテキスト上限: ${formatTokens(this.config.contextWindow)} tokens (${this.config.contextWindow.toLocaleString('en-US')})`);
+    lines.push(price ? `料金 (概算): ${formatPrice({ ...price, cacheRead: price.cacheRead ?? price.input })}` : '料金情報: なし（AMUBUFF_INPUT_PRICE / AMUBUFF_OUTPUT_PRICE で設定可能）');
+    if (!saved) lines.push('※ .amubuff/settings.json への保存に失敗しました（このセッション内では有効です）。');
+    this.entries.push({ id: this.nextEntryId++, type: 'info', kind: 'model', text: lines.join('\n') });
+    this._notify();
+    return true;
+  }
+
   addEntry(entry) {
     const e = { id: this.nextEntryId++, ...entry };
     this.entries.push(e);
@@ -144,6 +294,7 @@ class App {
   async start() {
     const c = this.config;
     this.entries = [];
+    this.addEntry({ type: 'logo', kind: 'logo', text: LOGO_LINES.join('\n') });
     this.addEntry({
       type: 'info',
       kind: 'banner',
@@ -152,7 +303,7 @@ class App {
     this.addEntry({
       type: 'info',
       kind: 'hint',
-      text: "Enter 送信 / Shift+Enter 改行 / Ctrl+C 中断（2回で終了） / PageUp・PageDown／マウスホイール ログスクロール / /help コマンド一覧",
+      text: "Enter 送信 / Shift+Enter 改行 / Ctrl+C 中断（2回で終了） / PageUp・PageDown／マウスホイール ログスクロール / Ctrl+T 新規タブ / /model モデル選択 / /help コマンド一覧",
     });
     if (c.instructionFiles.length) {
       this.addEntry({
@@ -307,6 +458,12 @@ class App {
   }
 
   _handleEvent(ev) {
+    if (this._runTab && this._runTab !== this.activeTab && !this._entriesOverride) {
+      this._entriesOverride = this._runTab.entries;
+      this._entriesOverrideTab = this._runTab;
+      try { this._handleEvent(ev); } finally { this._entriesOverride = null; this._entriesOverrideTab = null; }
+      return;
+    }
     const scope = ev.scope || null;
     const sub = scope && scope.subagentId;
     const label = sub ? `[${scope.subagentType}${scope.description ? ': ' + scope.description : ''}] ` : '';
@@ -446,8 +603,11 @@ class App {
         break;
       }
       case 'usage': {
-        this.usage = { ...ev.usage };
-        this.cost = ev.cost;
+        if (this._runTab) { this._runTab.usage = { ...ev.usage }; this._runTab.cost = ev.cost; }
+        if (!this._runTab || this._runTab === this.activeTab) {
+          this.usage = { ...ev.usage };
+          this.cost = ev.cost;
+        }
         break;
       }
       case 'compaction_start': {
@@ -521,6 +681,8 @@ class App {
   async sendUserMessage(displayText, promptText) {
     if (this.isBusy()) return;
     this.busy = true;
+    this._runTab = this.activeTab;
+    if (this.agent) this.agent.session = this._runTab.session;
     this.pendingPermission = null;
     this._compactionEntry = null;
     this._assistantEntries.clear();
@@ -541,10 +703,17 @@ class App {
         this.entries.push({ id: this.nextEntryId++, type: 'error', kind: 'agent-error', text: `エラー: ${message}${hint}` });
       }
     } finally {
+      const runTab = this._runTab;
       this.busy = false;
+      this._runTab = null;
       this.pendingPermission = null;
+      if (runTab) {
+        runTab.usage = { ...runTab.session.usage };
+        runTab.cost = this.agent.calculateCost(runTab.session.usage);
+      }
       this.usage = { ...this.session.usage };
       this.cost = this.agent.calculateCost(this.session.usage);
+      this._syncActiveTabUsage();
       this._notify();
     }
   }
@@ -819,7 +988,7 @@ class App {
     const lines = [
       'スラッシュコマンド:',
       '  /help              このヘルプを表示',
-      '  /model             利用可能なモデル一覧を表示',
+      '  /model             モデル選択ピッカーを開く（検索・↑↓・クリック、Escで取消）',
       '  /model <model-id>  モデルを変更（.amubuff/settings.json に保存）',
       '  /clear             会話をクリアして新しいセッションを開始',
       '  /resume            保存済みセッション一覧を表示',
@@ -849,6 +1018,9 @@ class App {
       '  Ctrl+C         実行中の処理を中断。待機中にもう一度押すと終了',
       '  ↑ / ↓          入力履歴（複数行入力中はカーソル移動）',
       '  PageUp/PageDown / マウスホイール  ログをスクロール',
+      '  Ctrl+T         新規タブ / Ctrl+W タブを閉じる',
+      '  Ctrl+Tab / Ctrl+Shift+Tab  次/前のタブ（端末により Alt+←/→ でも可）',
+      '  Alt+1..9       番号でタブ切替（タブバーをクリックでも可）',
       '  権限確認中      y = 許可 / n = 拒否 / a = このカテゴリを以降ずっと許可',
       '',
       'モックモードの入力例: read package.json / write out.txt hello / edit out.txt hello => bye / bash echo hi / glob **/*.js / explore',
@@ -864,6 +1036,10 @@ class App {
       this._notify();
       try {
         const models = await this.agent.listModels({ force: !this.agent.catalogLoaded });
+        if (typeof this.onModelPicker === 'function') {
+          this.onModelPicker(models);
+          return;
+        }
         const lines = [`利用可能なモデル (${models.length}):`];
         const maxShow = 60;
         for (const m of models.slice(0, maxShow)) {
@@ -887,28 +1063,7 @@ class App {
       }
       return;
     }
-    const model = args.replace(/^[`'"]|[`'"]$/g, '').trim();
-    if (!model) {
-      this.addError('モデル名を指定してください: /model <model-id>');
-      return;
-    }
-    this.agent.setModel(model);
-    this.session.model = model;
-    const saved = saveModelSetting(this.config.cwd, model);
-    try {
-      this.store.save(this.session);
-    } catch {
-      // reported elsewhere
-    }
-    this.usage = { ...this.session.usage };
-    this.cost = this.agent.calculateCost(this.session.usage);
-    const price = this.agent._pricingFor(model);
-    const lines = [`モデルを "${model}" に変更しました。`];
-    lines.push(`コンテキスト上限: ${formatTokens(this.config.contextWindow)} tokens (${this.config.contextWindow.toLocaleString('en-US')})`);
-    lines.push(price ? `料金 (概算): ${formatPrice({ ...price, cacheRead: price.cacheRead ?? price.input })}` : '料金情報: なし（AMUBUFF_INPUT_PRICE / AMUBUFF_OUTPUT_PRICE で設定可能）');
-    if (!saved) lines.push('※ .amubuff/settings.json への保存に失敗しました（このセッション内では有効です）。');
-    this.entries.push({ id: this.nextEntryId++, type: 'info', kind: 'model', text: lines.join('\n') });
-    this._notify();
+    this.setModel(args);
   }
 
   _cmdClear() {
@@ -923,7 +1078,7 @@ class App {
     this._subagents.clear();
     this.usage = { ...this.session.usage };
     this.cost = this.agent.calculateCost(this.session.usage);
-    this.entries = [];
+    this.entries = [{ id: this.nextEntryId++, type: 'logo', kind: 'logo', text: LOGO_LINES.join('\n') }];
     try {
       this.store.save(this.session);
     } catch {
@@ -1085,6 +1240,8 @@ class App {
 
 module.exports = {
   App,
+  LOGO_LINES,
+  LOGO_SMALL,
   BUILTIN_COMMANDS,
   formatInt,
   formatTokens,

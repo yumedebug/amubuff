@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatTokens, formatCost } = require('./app');
+const { formatTokens, formatCost, LOGO_LINES, LOGO_SMALL } = require('./app');
 const { contentText } = require('./tokens');
 
 // ---------------------------------------------------------------------------
@@ -165,6 +165,13 @@ function sanitizeInsert(text) {
 // TUI
 // ---------------------------------------------------------------------------
 
+function logoLines(width) {
+  if (width >= 63) return LOGO_LINES;
+  if (width >= 31) return LOGO_SMALL;
+  if (width >= 10) return ['AMUBUFF'];
+  return [];
+}
+
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const MAX_INPUT_ROWS = 7;
 const MAX_PREVIEW_LINES = 90;
@@ -204,6 +211,10 @@ class Tui {
     this._lastCursorRow = 0;
     this._lastCursorCol = 0;
     this._exitResolve = null;
+    this.picker = null;
+    this._tabRegions = [];
+    this._pickerGeom = null;
+    this._lastMouse = null;
     this._onData = (chunk) => this._handleData(chunk);
     this._onResize = () => {
       this.clearNext = true;
@@ -233,6 +244,7 @@ class Tui {
     if (this.history.length > 100) this.history = this.history.slice(-100);
     app.onUpdate = () => this._onAppUpdate();
     app.onExit = () => this.shutdown();
+    app.onModelPicker = (models) => this.openModelPicker(models);
     try {
       this.stdin.setRawMode(true);
     } catch {
@@ -509,8 +521,13 @@ class Tui {
     if (this.escTimer) return;
     this.escTimer = setTimeout(() => {
       this.escTimer = null;
-      if (this.pending.startsWith('\x1b')) this.pending = this.pending.slice(1);
-      this._consumeInput();
+      if (this.pending === '\x1b') {
+        this.pending = '';
+        this._performAction('escape');
+      } else if (this.pending.startsWith('\x1b')) {
+        this.pending = this.pending.slice(1);
+        this._consumeInput();
+      }
     }, 45);
     if (this.escTimer.unref) this.escTimer.unref();
   }
@@ -523,10 +540,17 @@ class Tui {
       const mods = m[2] ? Number(m[2]) : 1;
       const bits = Math.max(0, mods - 1);
       const shift = (bits & 1) !== 0;
+      const alt = (bits & 2) !== 0;
       const ctrl = (bits & 4) !== 0;
       if (code === 13) return { len: m[0].length, action: shift ? 'newline' : 'enter' };
-      if (code === 27) return { len: m[0].length, action: null };
-      if (code === 9) return { len: m[0].length, action: shift ? null : 'tab' };
+      if (code === 27) return { len: m[0].length, action: 'escape' };
+      if (code === 9 && ctrl) return { len: m[0].length, action: shift ? 'prevtab' : 'nexttab' };
+      if (code === 9) return { len: m[0].length, action: shift ? 'prevtab' : 'tab' };
+      if (code === 116 && ctrl) return { len: m[0].length, action: 'newtab' };
+      if (code === 119 && ctrl) return { len: m[0].length, action: 'closetab' };
+      if (alt && code >= 49 && code <= 57) return { len: m[0].length, action: 'tab:' + (code - 48) };
+      if (alt && code === 68) return { len: m[0].length, action: 'prevtab' };
+      if (alt && code === 67) return { len: m[0].length, action: 'nexttab' };
       if (code === 127) return { len: m[0].length, action: ctrl ? 'killword' : 'backspace' };
       if (code === 65) return { len: m[0].length, action: 'up' };
       if (code === 66) return { len: m[0].length, action: 'down' };
@@ -538,7 +562,6 @@ class Tui {
       if (code === 100 && ctrl) return { len: m[0].length, action: 'ctrld' };
       if (code === 107 && ctrl) return { len: m[0].length, action: 'killline' };
       if (code === 117 && ctrl) return { len: m[0].length, action: 'ctrlu' };
-      if (code === 119 && ctrl) return { len: m[0].length, action: 'killword' };
       return { len: m[0].length, action: null };
     }
     // xterm modifyOtherKeys: CSI 27 ; mods ; code ~
@@ -546,8 +569,12 @@ class Tui {
       const mods = Number(m[1]);
       const code = Number(m[2]);
       const shift = ((mods - 1) & 1) !== 0;
+      const ctrl = ((mods - 1) & 4) !== 0;
       if (code === 13) return { len: m[0].length, action: shift ? 'newline' : 'enter' };
-      if (code === 9) return { len: m[0].length, action: shift ? null : 'tab' };
+      if (code === 9 && ctrl) return { len: m[0].length, action: shift ? 'prevtab' : 'nexttab' };
+      if (code === 9) return { len: m[0].length, action: shift ? 'prevtab' : 'tab' };
+      if (code === 116 && ctrl) return { len: m[0].length, action: 'newtab' };
+      if (code === 119 && ctrl) return { len: m[0].length, action: 'closetab' };
       return { len: m[0].length, action: null };
     }
     // SS3 arrows / home / end
@@ -558,11 +585,14 @@ class Tui {
     // SGR mouse report: CSI < button ; x ; y M/m (wheel: 64=up, 65=down)
     if ((m = s.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])/))) {
       const button = Number(m[1]);
+      this._lastMouse = { button, x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' };
       let action = null;
       if ((button & 64) !== 0) {
         const dir = button & 3;
         if (dir === 0) action = 'wheelup';
         else if (dir === 1) action = 'wheeldown';
+      } else if (button === 0 && m[4] === 'M') {
+        action = 'click';
       }
       return { len: m[0].length, action };
     }
@@ -574,10 +604,14 @@ class Tui {
       const code = Number(parts[0] || 0);
       const mods = parts[1] ? Number(parts[1]) : 1;
       const shift = ((mods - 1) & 1) !== 0;
+      const alt = ((mods - 1) & 2) !== 0;
+      const ctrl = ((mods - 1) & 4) !== 0;
+      if (final === 'Z') return { len: m[0].length, action: 'prevtab' };
+      if (final === 'I' && ctrl) return { len: m[0].length, action: shift ? 'prevtab' : 'nexttab' };
       if (final === 'A') return { len: m[0].length, action: 'up' };
       if (final === 'B') return { len: m[0].length, action: 'down' };
-      if (final === 'C') return { len: m[0].length, action: 'right' };
-      if (final === 'D') return { len: m[0].length, action: 'left' };
+      if (final === 'C') return { len: m[0].length, action: alt ? 'nexttab' : 'right' };
+      if (final === 'D') return { len: m[0].length, action: alt ? 'prevtab' : 'left' };
       if (final === 'H') return { len: m[0].length, action: 'home' };
       if (final === 'F') return { len: m[0].length, action: 'end' };
       if (final === '~') {
@@ -591,6 +625,7 @@ class Tui {
       }
       return { len: m[0].length, action: null };
     }
+    if (/^\x1b[1-9]/.test(s)) return { len: 2, action: 'tab:' + s[1] };
     if (s.startsWith('\x1b\r') || s.startsWith('\x1b\n')) return { len: 2, action: 'newline' };
     if (s.startsWith('\x1b\x7f')) return { len: 2, action: 'killword' };
     if (/^\x1b\[[0-9;?<>]*$/.test(s) || s === '\x1bO') return null; // incomplete sequence: wait briefly
@@ -611,14 +646,14 @@ class Tui {
           if (this.pending.length > 6) {
             const safe = this.pending.slice(0, -6);
             this.pending = this.pending.slice(-6);
-            if (!this.app.pendingPermission) this._insert(safe);
+            if (!this.app.pendingPermission && !this.picker) this._insert(safe);
           }
           return;
         }
         const pasted = this.pending.slice(0, end);
         this.pending = this.pending.slice(end + 6);
         this.pasteMode = false;
-        if (!this.app.pendingPermission) this._insert(pasted);
+        if (!this.app.pendingPermission && !this.picker) this._insert(pasted);
         continue;
       }
       if (this.pending.startsWith('\x1b[200~')) {
@@ -644,7 +679,149 @@ class Tui {
     }
   }
 
+  // ------------------------------------------------------------ model picker
+
+  openModelPicker(models) {
+    const list = (models || []).map((m) => (typeof m === 'string' ? { id: m } : m)).filter((m) => m && m.id);
+    const current = list.findIndex((m) => m.id === this.app.config.model);
+    this.picker = { models: list, query: '', index: Math.max(0, current), scroll: 0 };
+    this.scheduleRender();
+    return this.picker;
+  }
+
+  _pickerFiltered() {
+    if (!this.picker) return [];
+    const q = this.picker.query.trim().toLowerCase();
+    if (!q) return this.picker.models;
+    return this.picker.models.filter((m) => m.id.toLowerCase().includes(q));
+  }
+
+  _pickerMove(delta) {
+    if (!this.picker) return;
+    const list = this._pickerFiltered();
+    if (!list.length) return;
+    this.picker.index = Math.max(0, Math.min(list.length - 1, this.picker.index + delta));
+    this.scheduleRender();
+  }
+
+  _pickerConfirm() {
+    if (!this.picker) return;
+    const list = this._pickerFiltered();
+    const chosen = list[this.picker.index];
+    this.picker = null;
+    this._pickerGeom = null;
+    if (chosen && typeof this.app.setModel === 'function') this.app.setModel(chosen.id);
+    this.scheduleRender();
+  }
+
+  _pickerCancel() {
+    this.picker = null;
+    this._pickerGeom = null;
+    this._setStatus('モデル選択を取消しました。', 1500);
+    this.scheduleRender();
+  }
+
+  // ------------------------------------------------------------------- tabs
+
+  _saveInputState() {
+    const tab = this.app.activeTab;
+    if (tab) {
+      tab.inputState = {
+        input: this.input, cursor: this.cursor, history: this.history,
+        historyIndex: this.historyIndex, historyDraft: this.historyDraft,
+        scrollOffset: this.scrollOffset,
+      };
+    }
+  }
+
+  _restoreInputState() {
+    const tab = this.app.activeTab;
+    const st = tab && tab.inputState;
+    if (st) {
+      this.input = st.input; this.cursor = st.cursor; this.history = st.history;
+      this.historyIndex = st.historyIndex; this.historyDraft = st.historyDraft;
+      this.scrollOffset = st.scrollOffset;
+    } else {
+      this.input = ''; this.cursor = 0; this.history = [];
+      this.historyIndex = -1; this.historyDraft = ''; this.scrollOffset = 0;
+      const msgs = (tab && tab.session && tab.session.messages) || [];
+      for (const m of msgs) {
+        if (m && m.role === 'user') {
+          const t = contentText(m.content);
+          if (t && !t.startsWith('[Conversation summary')) this.history.push(t);
+        }
+      }
+      if (this.history.length > 100) this.history = this.history.slice(-100);
+    }
+    this.clearNext = true;
+    this.scheduleRender();
+  }
+
+  _switchTab(index) {
+    if (typeof this.app.switchTab !== 'function') return;
+    this._saveInputState();
+    if (this.app.switchTab(index)) this._restoreInputState();
+  }
+
+  _newTab() {
+    if (typeof this.app.newTab !== 'function') return;
+    this._saveInputState();
+    this.app.newTab();
+    this._restoreInputState();
+  }
+
+  _closeTab() {
+    if (typeof this.app.closeTab !== 'function') return;
+    this._saveInputState();
+    if (this.app.closeTab()) this._restoreInputState();
+    else this._setStatus(this.app.tabs && this.app.tabs.length <= 1 ? '最後のタブは閉じられません。' : '実行中のタブは閉じられません。', 1800);
+  }
+
+  _handleClick() {
+    const mouse = this._lastMouse;
+    if (!mouse) return;
+    if (this.picker && this._pickerGeom) {
+      const g = this._pickerGeom;
+      if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
+        const idx = g.scroll + (mouse.y - g.listTop);
+        const list = this._pickerFiltered();
+        if (idx >= 0 && idx < list.length) {
+          this.picker.index = idx;
+          this._pickerConfirm();
+        }
+      }
+      return;
+    }
+    if (mouse.y === 2) {
+      const region = this._tabRegions.find((r) => mouse.x >= r.x1 && mouse.x <= r.x2);
+      if (region) this._switchTab(region.index);
+    }
+  }
+
   _performAction(action) {
+    if (this.picker) {
+      if (action === 'up') this._pickerMove(-1);
+      else if (action === 'down' || action === 'tab') this._pickerMove(1);
+      else if (action === 'pageup') this._pickerMove(-10);
+      else if (action === 'pagedown') this._pickerMove(10);
+      else if (action === 'wheelup') this._pickerMove(-1);
+      else if (action === 'wheeldown') this._pickerMove(1);
+      else if (action === 'enter') this._pickerConfirm();
+      else if (action === 'escape' || action === 'ctrlc') this._pickerCancel();
+      else if (action === 'backspace') {
+        this.picker.query = Array.from(this.picker.query).slice(0, -1).join('');
+        this.picker.index = 0;
+        this.scheduleRender();
+      } else if (action === 'click') this._handleClick();
+      return;
+    }
+    if (action === 'click') { this._handleClick(); return; }
+    if (action === 'newtab') { this._newTab(); return; }
+    if (action === 'closetab') { this._closeTab(); return; }
+    if (action === 'nexttab') { this._switchTab((this.app.activeTabIndex || 0) + 1); return; }
+    if (action === 'prevtab') { this._switchTab((this.app.activeTabIndex || 0) - 1); return; }
+    if (typeof action === 'string' && action.startsWith('tab:')) { this._switchTab(Number(action.slice(4)) - 1); return; }
+    if (action === 'escape') return;
     if (this.app.pendingPermission) {
       // Only permission answers, Ctrl+C and log scrolling are accepted while waiting.
       if (action === 'pageup') this._scroll(1);
@@ -736,6 +913,25 @@ class Tui {
 
   _handleChar(ch) {
     const app = this.app;
+    if (this.picker) {
+      if (ch === '\x03' || ch === '\x1b') this._pickerCancel();
+      else if (ch === '\r' || ch === '\n') this._pickerConfirm();
+      else if (ch === '\x7f' || ch === '\b') {
+        this.picker.query = Array.from(this.picker.query).slice(0, -1).join('');
+        this.picker.index = 0;
+        this.scheduleRender();
+      } else if (ch === '\x15') {
+        this.picker.query = '';
+        this.picker.index = 0;
+        this.scheduleRender();
+      } else if (ch.codePointAt(0) >= 32) {
+        this.picker.query += ch;
+        this.picker.index = 0;
+        this.scheduleRender();
+      }
+      return;
+    }
+    if (ch === '\x14') { this._newTab(); return; }
     if (ch === '\x03') {
       this._handleCtrlC();
       return;
@@ -780,7 +976,7 @@ class Tui {
         this.scheduleRender();
         return;
       case '\x17':
-        this._killWordBack();
+        this._closeTab();
         return;
       case '\x0c':
         this.clearNext = true;
@@ -815,14 +1011,19 @@ class Tui {
     const brandShort = ' amubuff ';
     const provider = cfg.mock ? 'mock' : cfg.provider || 'API';
     const model = cfg.model || '(no model)';
-    const rightPlain = ` tok ${formatTokens(app.usage.totalTokens)} │ ${formatCost(app.cost && app.cost.amount)} `;
-    const rightSegs = [
+    let rightPlain = ` tok ${formatTokens(app.usage.totalTokens)} │ ${formatCost(app.cost && app.cost.amount)} `;
+    let rightSegs = [
       { t: ' ', c: bg },
       { t: `tok ${formatTokens(app.usage.totalTokens)}`, c: `38;5;252;${bg}` },
       { t: ' │ ', c: `38;5;240;${bg}` },
       { t: formatCost(app.cost && app.cost.amount), c: `38;5;114;${bg}` },
       { t: ' ', c: bg },
     ];
+    if (cols < 48) {
+      // Narrow terminal: keep brand + model readable, drop token/cost readout.
+      rightPlain = ' ';
+      rightSegs = [{ t: ' ', c: bg }];
+    }
     const w = (segs) => segs.reduce((n, s) => n + displayWidth(s.t), 0);
     const rightW = displayWidth(rightPlain);
     const cwdDisplay = this._shortCwd(200);
@@ -891,6 +1092,11 @@ class Tui {
     const bg = '48;5;236';
     let text;
     let style;
+    if (this.picker) {
+      const list = this._pickerFiltered();
+      const text = truncatePlain(` モデル選択: ${list.length} 件 — 文字入力で検索 / ↑↓・ホイール 選択 / Enter・クリック 確定 / Esc 取消 `, cols, '…');
+      return padToWidth(this.c('1;38;5;16;48;5;45', text), cols);
+    }
     if (app.pendingPermission) {
       const p = app.pendingPermission;
       const subLabel = p.scope && p.scope.subagentType ? ` [${p.scope.subagentType}]` : '';
@@ -918,6 +1124,99 @@ class Tui {
     return padToWidth(line, cols);
   }
 
+  _composeTabBar(cols) {
+    const bg = '48;5;234';
+    const list = typeof this.app.tabList === 'function'
+      ? this.app.tabList()
+      : [{ index: 0, title: 'セッション 1', active: true, running: Boolean(this.app.busy) }];
+    const frame = SPINNER[Math.floor(Date.now() / 90) % SPINNER.length];
+    const segments = list.map((t) => {
+      const mark = t.running ? frame + ' ' : '';
+      const label = ` ${t.index + 1}: ${mark}${truncatePlain(t.title || '', 16)} `;
+      return { ...t, label, width: displayWidth(label) + 1 };
+    });
+    // Window around the active tab so it is always visible on narrow terminals.
+    let start = 0;
+    let end = segments.length;
+    const totalW = () => segments.slice(start, end).reduce((n, s) => n + s.width, 0);
+    while (totalW() > cols && end - start > 1) {
+      const active = list.findIndex((t) => t.active);
+      if (end - 1 > active && (active - start <= end - 1 - active)) end--;
+      else if (start < active) start++;
+      else end--;
+    }
+    this._tabRegions = [];
+    let x = 1;
+    let line = '';
+    for (const seg of segments.slice(start, end)) {
+      const label = truncatePlain(seg.label, Math.max(4, cols - x + 1));
+      const w = displayWidth(label);
+      this._tabRegions.push({ index: seg.index, x1: x, x2: x + w - 1 });
+      const style = seg.active ? '1;38;5;255;48;5;238' : seg.running ? `38;5;221;${bg}` : `38;5;245;${bg}`;
+      line += this.c(style, label) + this.c(bg, ' ');
+      x += w + 1;
+      if (x > cols) break;
+    }
+    const filler = Math.max(0, cols - displayWidth(line));
+    return padToWidth(line + this.c(bg, ' '.repeat(filler)), cols);
+  }
+
+  _composePicker(cols, logHeight) {
+    const picker = this.picker;
+    const list = this._pickerFiltered();
+    if (picker.index >= list.length) picker.index = Math.max(0, list.length - 1);
+    const boxW = Math.max(24, Math.min(cols - 2, 74));
+    const innerW = boxW - 4;
+    const maxList = Math.max(1, logHeight - 5);
+    const visibleCount = Math.min(maxList, Math.max(1, list.length));
+    let scroll = picker.scroll || 0;
+    if (picker.index < scroll) scroll = picker.index;
+    if (picker.index >= scroll + visibleCount) scroll = picker.index - visibleCount + 1;
+    scroll = Math.max(0, Math.min(scroll, Math.max(0, list.length - visibleCount)));
+    picker.scroll = scroll;
+    const border = '38;5;45';
+    const lines = [];
+    const title = ` モデルを選択 (${list.length}/${picker.models.length}) `;
+    lines.push(this.c(border, '╭─' + title + '─'.repeat(Math.max(0, boxW - 3 - displayWidth(title))) + '╮'));
+    const queryText = truncatePlain(`検索: ${picker.query}▌`, innerW);
+    lines.push(this.c(border, '│ ') + this.c('1;38;5;255', padToWidth(queryText, innerW)) + this.c(border, ' │'));
+    lines.push(this.c(border, '├' + '─'.repeat(Math.max(0, boxW - 2)) + '┤'));
+    for (let i = 0; i < visibleCount; i++) {
+      const idx = scroll + i;
+      const m = list[idx];
+      let row;
+      if (!m) {
+        row = padToWidth('  (一致するモデルがありません)', innerW);
+        lines.push(this.c(border, '│ ') + this.c('38;5;245', row) + this.c(border, ' │'));
+        continue;
+      }
+      const current = m.id === this.app.config.model;
+      const selected = idx === picker.index;
+      let label = `${selected ? '›' : ' '} ${current ? '●' : ' '} ${m.id}`;
+      if (m.contextLength) label += `  [${formatTokens(m.contextLength)} ctx]`;
+      label = truncatePlain(label, innerW);
+      const style = selected ? '1;38;5;16;48;5;45' : current ? '1;38;5;114' : '38;5;252';
+      lines.push(this.c(border, '│ ') + this.c(style, padToWidth(label, innerW)) + this.c(border, ' │'));
+    }
+    const foot = truncatePlain('↑↓/ホイール 選択 · Enter/クリック 確定 · Esc 取消', innerW);
+    lines.push(this.c(border, '│ ') + this.c('38;5;245', padToWidth(foot, innerW)) + this.c(border, ' │'));
+    lines.push(this.c(border, '╰' + '─'.repeat(Math.max(0, boxW - 2)) + '╯'));
+    const leftPad = Math.max(0, Math.floor((cols - boxW) / 2));
+    const topPad = Math.max(0, Math.floor((logHeight - lines.length) / 2));
+    this._pickerGeom = {
+      left: leftPad + 1,
+      right: leftPad + boxW,
+      listTop: 2 + topPad + 3 + 1, // header+tabbar rows, then box title/search/divider
+      visibleCount,
+      scroll,
+    };
+    const out = [];
+    for (let i = 0; i < topPad; i++) out.push(' '.repeat(cols));
+    for (const l of lines) out.push(padToWidth(' '.repeat(leftPad) + l, cols));
+    while (out.length < logHeight) out.push(' '.repeat(cols));
+    return out.slice(0, logHeight);
+  }
+
   _renderEntry(entry, cw) {
     const out = [];
     const c = (code, text) => this.c(code, text);
@@ -929,6 +1228,14 @@ class Tui {
         else out.push((prefixFn ? prefixFn(l, false) : '') + (styleCode ? c(styleCode, l) : l));
       }
     };
+
+    if (entry.type === 'logo') {
+      const lines = logoLines(cw);
+      if (!lines.length) return out;
+      blank();
+      for (const l of lines) out.push(c('1;38;5;213', truncatePlain(l, cw)));
+      return out;
+    }
 
     if (entry.type === 'user') {
       blank();
@@ -1179,13 +1486,13 @@ class Tui {
     // Input layout decides how many rows the input box needs.
     const layout = layoutInput(this.input, this.cursor, inputWidth);
     const totalInputRows = layout.rows.length;
-    const maxVisible = Math.min(MAX_INPUT_ROWS, Math.max(1, rows - 7));
+    const maxVisible = Math.min(MAX_INPUT_ROWS, Math.max(1, rows - 8));
     const visibleInputRows = Math.min(maxVisible, totalInputRows);
     let inputStart = 0;
     if (totalInputRows > visibleInputRows) {
       inputStart = Math.max(0, Math.min(totalInputRows - visibleInputRows, layout.cursorRow - Math.floor(visibleInputRows / 2)));
     }
-    const logHeight = Math.max(1, rows - 1 - (visibleInputRows + 2) - 1);
+    const logHeight = Math.max(1, rows - 1 - 1 - (visibleInputRows + 2) - 1);
     this.logHeight = logHeight;
 
     const allLines = this._flattenLog(cw);
@@ -1200,12 +1507,18 @@ class Tui {
 
     const frame = [];
     frame.push(this._composeHeader(cols));
-    for (let i = 0; i < padTop; i++) frame.push(' '.repeat(cols));
-    for (const line of visible) frame.push(' ' + padToWidth(line, cw) + ' ');
+    frame.push(this._composeTabBar(cols));
+    if (this.picker) {
+      for (const line of this._composePicker(cols, logHeight)) frame.push(line);
+    } else {
+      this._pickerGeom = null;
+      for (let i = 0; i < padTop; i++) frame.push(' '.repeat(cols));
+      for (const line of visible) frame.push(' ' + padToWidth(line, cw) + ' ');
+    }
 
     // Input box
     const borderCode = pending ? '38;5;221' : this.app.isBusy() ? '38;5;240' : '38;5;245';
-    const topLabel = pending ? '権限確認' : '入力';
+    const topLabel = pending ? '権限確認' : this.picker ? 'モデル選択中' : '入力';
     const topDashes = Math.max(0, cols - 5 - displayWidth(topLabel));
     frame.push(this.c(borderCode, '╭─ ' + topLabel + ' ' + '─'.repeat(topDashes) + '╮'));
     const cursorRowDisplay = layout.cursorRow - inputStart;
@@ -1229,7 +1542,7 @@ class Tui {
     frame.push(this._composeStatus(cols));
 
     // Cursor position inside the input box.
-    const cursorAbsRow = 3 + logHeight + cursorRowDisplay;
+    const cursorAbsRow = 4 + logHeight + cursorRowDisplay;
     const cursorAbsCol = Math.min(cols - 1, 3 + cursorColDisplay);
     this._lastCursorRow = cursorAbsRow;
     this._lastCursorCol = cursorAbsCol;
@@ -1242,7 +1555,7 @@ class Tui {
       prefix = '\x1b[H';
     }
     let data = '\x1b[?25l' + prefix + frame.join('\r\n');
-    if (!pending) data += `\x1b[${cursorAbsRow};${cursorAbsCol}H\x1b[?25h`;
+    if (!pending && !this.picker) data += `\x1b[${cursorAbsRow};${cursorAbsCol}H\x1b[?25h`;
     // Synchronized output is ignored by terminals that do not support it.
     try {
       this.stdout.write('\x1b[?2026h' + data + '\x1b[?2026l');
@@ -1263,5 +1576,6 @@ module.exports = {
   wrapPlain,
   layoutInput,
   sanitizeInsert,
+  logoLines,
   ANSI_RE,
 };

@@ -173,7 +173,8 @@ test('App slash commands: help, model, cost, todos, clear, resume, unknown, exit
   assert.notEqual(app.session.id, firstSessionId);
   assert.match(info('clear'), /会話をクリア/);
   assert.equal(app.usage.calls, 0);
-  assert.equal(app.entries.length, 1);
+  assert.equal(app.entries.length, 2); // logo + clear notice
+  assert.equal(app.entries[0].type, 'logo');
 
   app.submit('/resume');
   assert.match(info('resume-list'), /保存済みセッション \(2\)/);
@@ -314,5 +315,42 @@ test('App /update reports updated, already-latest and not-git', withTmpDir(async
     () => !app.isBusy() && app.entries.some((e) => e.type === 'error' && /fast-forward/.test(e.text)),
     { label: 'update failed' }
   );
+  app.dispose();
+}));
+
+test('App tabs keep separate sessions/entries and model picker hook fires', withTmpDir(async (dir) => {
+  const { app } = makeApp(dir, { env: { AMUBUFF_MOCK_DELAY_MS: '0' } });
+  await app.start();
+  await app.waitForBackground();
+  assert.equal(app.entries[0].type, 'logo', 'ASCII logo at log head');
+  const firstSession = app.session.id;
+  app.entries.push({ id: 9999, type: 'user', text: 'first tab message' });
+
+  const tab2 = app.newTab();
+  assert.equal(app.tabs.length, 2);
+  assert.equal(app.activeTab, tab2);
+  assert.notEqual(app.session.id, firstSession);
+  assert.equal(app.entries[0].type, 'logo');
+  assert.ok(!app.entries.some((e) => e.text === 'first tab message'));
+
+  assert.equal(app.switchTab(0), true);
+  assert.equal(app.session.id, firstSession);
+  assert.ok(app.entries.some((e) => e.text === 'first tab message'));
+  assert.equal(app.tabList()[0].active, true);
+  assert.match(app.tabList()[0].title, /first tab message/);
+
+  // Closing the other tab keeps the active one; last tab cannot close.
+  assert.equal(app.closeTab(1), true);
+  assert.equal(app.tabs.length, 1);
+  assert.equal(app.closeTab(0), false);
+
+  // /model with a picker hook hands the model list to the UI instead of printing.
+  let picked = null;
+  app.onModelPicker = (models) => { picked = models; };
+  app.submit('/model');
+  await waitFor(() => picked !== null, { label: 'model picker hook' });
+  assert.ok(picked.some((m) => m.id === 'mock-model'));
+  app.onModelPicker = null;
+  assert.equal(app.setModel('mock-model'), true);
   app.dispose();
 }));
