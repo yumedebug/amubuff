@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatTokens, formatCost, LOGO_LINES, LOGO_SMALL } = require('./app');
+const { formatTokens, formatCost, LOGO_LINES, LOGO_SMALL, COMMAND_DEFS } = require('./app');
 const { contentText } = require('./tokens');
 
 // ---------------------------------------------------------------------------
@@ -212,6 +212,11 @@ class Tui {
     this._lastCursorCol = 0;
     this._exitResolve = null;
     this.picker = null;
+    this._paletteIndex = 0;
+    this._paletteQuery = null;
+    this._paletteScroll = 0;
+    this._paletteGeom = null;
+    this._paletteDismissedFor = null;
     this._tabRegions = [];
     this._pickerGeom = null;
     this._lastMouse = null;
@@ -723,6 +728,70 @@ class Tui {
     this.scheduleRender();
   }
 
+  // --------------------------------------------------------- command palette
+
+  // Open while the whole input is "/query" (no space yet) with the cursor at
+  // the end, so normal prose and argument typing are never disturbed.
+  _paletteState() {
+    if (this.picker || this.app.pendingPermission || (this.app.isBusy && this.app.isBusy())) return null;
+    const m = this.input.match(/^\/([^\s\/]*)$/);
+    if (!m) return null;
+    if (this.cursor !== Array.from(this.input).length) return null;
+    if (this._paletteDismissedFor === this.input) return null;
+    const query = m[1].toLowerCase();
+    const all = typeof this.app.commandList === 'function'
+      ? this.app.commandList()
+      : (COMMAND_DEFS || []).map((d) => ({ ...d }));
+    const list = !query
+      ? all
+      : all.filter((c) => c.name.toLowerCase().includes(query) || String(c.description || '').toLowerCase().includes(query));
+    if (this._paletteQuery !== query) {
+      this._paletteQuery = query;
+      this._paletteIndex = 0;
+      this._paletteScroll = 0;
+    }
+    this._paletteIndex = Math.max(0, Math.min(Math.max(0, list.length - 1), this._paletteIndex));
+    return { query, list, index: this._paletteIndex };
+  }
+
+  _paletteMove(delta) {
+    const st = this._paletteState();
+    if (!st || !st.list.length) return;
+    this._paletteIndex = Math.max(0, Math.min(st.list.length - 1, st.index + delta));
+    this.scheduleRender();
+  }
+
+  _paletteConfirm() {
+    const st = this._paletteState();
+    if (!st || !st.list.length) return false;
+    const cmd = st.list[st.index];
+    this._paletteDismissedFor = null;
+    this._paletteQuery = null;
+    if (cmd.args) {
+      // Leave "/name " in the input so arguments can be typed; Enter then runs it.
+      this._setInput('/' + cmd.name + ' ');
+      this.scheduleRender();
+      return true;
+    }
+    const text = '/' + cmd.name;
+    this._pushHistory(text);
+    this.input = '';
+    this.cursor = 0;
+    this.historyIndex = -1;
+    this.historyDraft = '';
+    this.scrollOffset = 0;
+    const accepted = this.app.submit(text);
+    if (!accepted) this._setInput(text);
+    this.scheduleRender();
+    return true;
+  }
+
+  _paletteClose() {
+    this._paletteDismissedFor = this.input;
+    this._paletteGeom = null;
+    this.scheduleRender();
+  }
+
   // ------------------------------------------------------------------- tabs
 
   _saveInputState() {
@@ -781,7 +850,20 @@ class Tui {
 
   _handleHover() {
     const mouse = this._lastMouse;
-    if (!mouse || !this.picker || !this._pickerGeom) return;
+    if (!mouse) return;
+    const pal = this._paletteState();
+    if (pal && this._paletteGeom) {
+      const g = this._paletteGeom;
+      if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
+        const idx = g.scroll + (mouse.y - g.listTop);
+        if (idx >= 0 && idx < pal.list.length && idx !== this._paletteIndex) {
+          this._paletteIndex = idx;
+          this.scheduleRender();
+        }
+      }
+      return;
+    }
+    if (!this.picker || !this._pickerGeom) return;
     const g = this._pickerGeom;
     if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
       const idx = g.scroll + (mouse.y - g.listTop);
@@ -796,6 +878,18 @@ class Tui {
   _handleClick() {
     const mouse = this._lastMouse;
     if (!mouse) return;
+    const pal = this._paletteState();
+    if (pal && this._paletteGeom) {
+      const g = this._paletteGeom;
+      if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
+        const idx = g.scroll + (mouse.y - g.listTop);
+        if (idx >= 0 && idx < pal.list.length) {
+          this._paletteIndex = idx;
+          this._paletteConfirm();
+        }
+      }
+      return;
+    }
     if (this.picker && this._pickerGeom) {
       const g = this._pickerGeom;
       if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
@@ -832,6 +926,19 @@ class Tui {
       } else if (action === 'click') this._handleClick();
       else if (action === 'hover') this._handleHover();
       return;
+    }
+    if (this._paletteState()) {
+      if (action === 'up') { this._paletteMove(-1); return; }
+      if (action === 'down' || action === 'tab') { this._paletteMove(1); return; }
+      if (action === 'pageup') { this._paletteMove(-8); return; }
+      if (action === 'pagedown') { this._paletteMove(8); return; }
+      if (action === 'wheelup') { this._paletteMove(-1); return; }
+      if (action === 'wheeldown') { this._paletteMove(1); return; }
+      if (action === 'enter') { if (!this._paletteConfirm()) this._onEnter(); return; }
+      if (action === 'escape') { this._paletteClose(); return; }
+      if (action === 'hover') { this._handleHover(); return; }
+      if (action === 'click') { this._handleClick(); return; }
+      // Other keys (backspace, left/right, ctrl+c, tabs...) fall through.
     }
     if (action === 'hover') return;
     if (action === 'click') { this._handleClick(); return; }
@@ -965,7 +1072,11 @@ class Tui {
     const code = ch.codePointAt(0);
     switch (ch) {
       case '\r':
+        if (this._paletteState() && this._paletteConfirm()) return;
         this._onEnter();
+        return;
+      case '\x1b':
+        if (this._paletteState()) this._paletteClose();
         return;
       case '\n':
         this._insert('\n');
@@ -1111,6 +1222,11 @@ class Tui {
     const bg = '48;5;236';
     let text;
     let style;
+    const pal = this._paletteState();
+    if (pal) {
+      const text = truncatePlain(` コマンド: ${pal.list.length} 件 — 文字入力で検索 / ↑↓・ホイール・ホバー 選択 / Enter・クリック 確定 / Esc 閉じる `, cols, '…');
+      return padToWidth(this.c('1;38;5;16;48;5;45', text), cols);
+    }
     if (this.picker) {
       const list = this._pickerFiltered();
       const text = truncatePlain(` モデル選択: ${list.length} 件 — 文字入力で検索 / ↑↓・ホイール 選択 / Enter・クリック 確定 / Esc 取消 `, cols, '…');
@@ -1241,6 +1357,47 @@ class Tui {
     for (const l of lines) out.push(padToWidth(' '.repeat(leftPad) + l, cols));
     while (out.length < logHeight) out.push(' '.repeat(cols));
     return out.slice(0, logHeight);
+  }
+
+  _composePalette(cols, pal, topRow) {
+    const list = pal.list;
+    const boxW = Math.max(24, Math.min(cols - 2, 78));
+    const innerW = boxW - 4;
+    const visibleCount = Math.min(8, Math.max(1, list.length));
+    let scroll = this._paletteScroll || 0;
+    if (pal.index < scroll) scroll = pal.index;
+    if (pal.index >= scroll + visibleCount) scroll = pal.index - visibleCount + 1;
+    scroll = Math.max(0, Math.min(scroll, Math.max(0, list.length - visibleCount)));
+    this._paletteScroll = scroll;
+    const border = '38;5;45';
+    const lines = [];
+    const title = ` コマンド (${list.length}) `;
+    lines.push(this.c(border, '╭─' + title + '─'.repeat(Math.max(0, boxW - 3 - displayWidth(title))) + '╮'));
+    const nameW = Math.min(22, Math.max(10, ...list.map((c) => displayWidth('/' + c.name + (c.argumentHint ? ' ' + c.argumentHint : '')))));
+    for (let i = 0; i < visibleCount; i++) {
+      const idx = scroll + i;
+      const cmd = list[idx];
+      if (!cmd) {
+        lines.push(this.c(border, '│ ') + this.c('38;5;245', padToWidth('  (一致するコマンドがありません)', innerW)) + this.c(border, ' │'));
+        continue;
+      }
+      const selected = idx === pal.index;
+      const name = '/' + cmd.name + (cmd.argumentHint ? ' ' + cmd.argumentHint : '');
+      const descW = Math.max(0, innerW - 2 - nameW - 2);
+      const label = `${selected ? '›' : ' '} ` + padToWidth(truncatePlain(name, nameW), nameW) + '  ' + truncatePlain(cmd.description || '', descW);
+      const style = selected ? '1;38;5;16;48;5;45' : '38;5;252';
+      lines.push(this.c(border, '│ ') + this.c(style, padToWidth(truncatePlain(label, innerW), innerW)) + this.c(border, ' │'));
+    }
+    lines.push(this.c(border, '╰' + '─'.repeat(Math.max(0, boxW - 2)) + '╯'));
+    const leftPad = Math.max(0, Math.floor((cols - boxW) / 2));
+    this._paletteGeom = {
+      left: leftPad + 1,
+      right: leftPad + boxW,
+      listTop: topRow + 1,
+      visibleCount,
+      scroll,
+    };
+    return lines.map((l) => padToWidth(' '.repeat(leftPad) + l, cols));
   }
 
   _renderEntry(entry, cw) {
@@ -1518,7 +1675,9 @@ class Tui {
     if (totalInputRows > visibleInputRows) {
       inputStart = Math.max(0, Math.min(totalInputRows - visibleInputRows, layout.cursorRow - Math.floor(visibleInputRows / 2)));
     }
-    const logHeight = Math.max(1, rows - 1 - 1 - (visibleInputRows + 2) - 1);
+    const pal = this.picker ? null : this._paletteState();
+    const paletteRows = pal ? Math.min(8, Math.max(1, pal.list.length)) + 2 : 0;
+    const logHeight = Math.max(1, rows - 1 - 1 - (visibleInputRows + 2) - 1 - paletteRows);
     this.logHeight = logHeight;
 
     const allLines = this._flattenLog(cw);
@@ -1542,9 +1701,15 @@ class Tui {
       for (const line of visible) frame.push(' ' + padToWidth(line, cw) + ' ');
     }
 
+    if (pal) {
+      for (const line of this._composePalette(cols, pal, 2 + logHeight + 1)) frame.push(line);
+    } else {
+      this._paletteGeom = null;
+    }
+
     // Input box
     const borderCode = pending ? '38;5;221' : this.app.isBusy() ? '38;5;240' : '38;5;245';
-    const topLabel = pending ? '権限確認' : this.picker ? 'モデル選択中' : '入力';
+    const topLabel = pending ? '権限確認' : this.picker ? 'モデル選択中' : pal ? 'コマンド' : '入力';
     const topDashes = Math.max(0, cols - 5 - displayWidth(topLabel));
     frame.push(this.c(borderCode, '╭─ ' + topLabel + ' ' + '─'.repeat(topDashes) + '╮'));
     const cursorRowDisplay = layout.cursorRow - inputStart;
@@ -1568,7 +1733,7 @@ class Tui {
     frame.push(this._composeStatus(cols));
 
     // Cursor position inside the input box.
-    const cursorAbsRow = 4 + logHeight + cursorRowDisplay;
+    const cursorAbsRow = 4 + logHeight + paletteRows + cursorRowDisplay;
     const cursorAbsCol = Math.min(cols - 1, 3 + cursorColDisplay);
     this._lastCursorRow = cursorAbsRow;
     this._lastCursorCol = cursorAbsCol;

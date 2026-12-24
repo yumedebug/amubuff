@@ -354,3 +354,22 @@ test('App tabs keep separate sessions/entries and model picker hook fires', with
   assert.equal(app.setModel('mock-model'), true);
   app.dispose();
 }));
+
+test('App.commandList includes builtins, settings entries and custom commands', withTmpDir(async (dir) => {
+  writeFile(dir, '.amubuff/commands/review.md', '---\ndescription: PRをレビュー\nargument-hint: <number>\n---\nreview $1\n');
+  writeFile(dir, '.amubuff/commands/ping.md', 'read note.txt\n');
+  const { app } = makeApp(dir);
+  const list = app.commandList();
+  const names = list.map((c) => c.name);
+  for (const n of BUILTIN_COMMANDS) assert.ok(names.includes(n), `missing /${n}`);
+  const model = list.find((c) => c.name === 'model');
+  assert.match(model.description, /設定/);
+  assert.equal(model.args, true);
+  assert.ok(list.find((c) => c.name === 'profile'));
+  const review = list.find((c) => c.name === 'review');
+  assert.equal(review.kind, 'custom');
+  assert.equal(review.description, 'PRをレビュー');
+  assert.equal(review.args, true);
+  assert.equal(list.find((c) => c.name === 'ping').args, false);
+  app.dispose();
+}));

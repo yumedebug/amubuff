@@ -10,6 +10,26 @@ const { runUpdate } = require('./update');
 
 const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'update', 'plan', 'memory', 'skills', 'profile', 'export', 'exit', 'quit'];
 
+// Command palette / help metadata. `args: true` means the palette leaves
+// "/name " in the input so arguments can be typed before running.
+const COMMAND_DEFS = [
+  { name: 'help', description: 'ヘルプを表示（コマンド・キー操作・設定例）' },
+  { name: 'model', description: '設定: モデルを選択・変更（ピッカー / モデルID指定）', argumentHint: '[model-id]', args: true },
+  { name: 'clear', description: '会話をクリアして新しいセッションを開始' },
+  { name: 'resume', description: '保存済みセッションの一覧・再開', argumentHint: '[番号|ID|latest]', args: true },
+  { name: 'cost', description: 'トークン使用量と推定コストを表示' },
+  { name: 'todos', description: 'Todo リストを表示' },
+  { name: 'compact', description: '会話履歴を今すぐ要約して圧縮' },
+  { name: 'update', description: 'amubuff 本体を最新版に更新（git pull）' },
+  { name: 'plan', description: 'プランモード切替・計画の承認', argumentHint: '[on|off|approve]', args: true },
+  { name: 'memory', description: '永続メモリの表示・検索・保存', argumentHint: '[検索語|add <文>]', args: true },
+  { name: 'skills', description: '保存済みスキル一覧・有効化/無効化', argumentHint: '[enable|disable <名前>]', args: true },
+  { name: 'profile', description: '設定: プロファイルの表示・切替', argumentHint: '[名前]', args: true },
+  { name: 'export', description: 'セッションを pi 形式 JSONL で書き出し', argumentHint: '[path]', args: true },
+  { name: 'exit', description: '終了' },
+  { name: 'quit', description: '終了' },
+];
+
 const LOGO_LINES = [
   ' █████╗ ███╗   ███╗██╗   ██╗██████╗ ██╗   ██╗███████╗███████╗',
   '██╔══██╗████╗ ████║██║   ██║██╔══██╗██║   ██║██╔════╝██╔════╝',
@@ -664,6 +684,36 @@ class App {
     this._notify();
   }
 
+  // All slash commands for the palette: builtins, plugin commands, custom commands.
+  commandList() {
+    const list = COMMAND_DEFS.map((d) => ({ ...d, kind: 'builtin' }));
+    const seen = new Set(list.map((d) => d.name));
+    for (const [name, template] of Object.entries(this.pluginCommands || {})) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      list.push({
+        name,
+        description: 'プラグインコマンド',
+        argumentHint: '[args]',
+        args: /\$(ARGUMENTS|[1-9])\b/.test(String(template || '')),
+        kind: 'plugin',
+      });
+    }
+    const custom = this.config && this.config.customCommands ? Array.from(this.config.customCommands.values()) : [];
+    for (const c of custom) {
+      if (seen.has(c.name)) continue;
+      seen.add(c.name);
+      list.push({
+        name: c.name,
+        description: c.description || 'カスタムコマンド',
+        argumentHint: c.argumentHint || '',
+        args: Boolean(c.argumentHint) || /\$(ARGUMENTS|[1-9])\b/.test(String(c.template || '')),
+        kind: 'custom',
+      });
+    }
+    return list;
+  }
+
   // ------------------------------------------------------------------ submit
 
   submit(text) {
@@ -986,7 +1036,7 @@ class App {
   _cmdHelp() {
     const custom = Array.from(this.config.customCommands.values());
     const lines = [
-      'スラッシュコマンド:',
+      'スラッシュコマンド:（入力欄で / を打つとコマンドパレットが開き、検索・↑↓・クリックで選べます）',
       '  /help              このヘルプを表示',
       '  /model             モデル選択ピッカーを開く（検索・↑↓・クリック、Escで取消）',
       '  /model <model-id>  モデルを変更（.amubuff/settings.json に保存）',
@@ -1243,6 +1293,7 @@ module.exports = {
   LOGO_LINES,
   LOGO_SMALL,
   BUILTIN_COMMANDS,
+  COMMAND_DEFS,
   formatInt,
   formatTokens,
   formatCost,

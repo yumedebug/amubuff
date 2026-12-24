@@ -560,3 +560,83 @@ test('ASCII logo renders at startup size and shrinks on narrow terminals', () =>
   }
   tui.shutdown();
 });
+
+test('command palette: opens on /, filters, arrows/wheel/hover, enter, esc, click', () => {
+  const app = fakeApp();
+  app.commandList = () => [
+    { name: 'help', description: 'ヘルプを表示' },
+    { name: 'model', description: '設定: モデルを選択・変更', argumentHint: '[model-id]', args: true },
+    { name: 'profile', description: '設定: プロファイルの表示・切替', argumentHint: '[名前]', args: true },
+    { name: 'review', description: 'カスタムレビュー', argumentHint: '<number>', args: true, kind: 'custom' },
+    { name: 'exit', description: '終了' },
+  ];
+  const { tui, out } = makeTui(app);
+
+  // Normal prose does not open the palette.
+  tui._handleData('hello');
+  assert.equal(tui._paletteState(), null);
+  tui._handleData('\x15'); // Ctrl+U clear
+
+  // Typing / opens the palette with all commands and descriptions.
+  tui._handleData('/');
+  let st = tui._paletteState();
+  assert.ok(st);
+  assert.equal(st.list.length, 5);
+  out.length = 0;
+  tui.color = true;
+  tui.render();
+  tui.color = false;
+  assert.match(stripAnsi(out.join('')), /コマンド \(5\)/);
+  assert.match(stripAnsi(out.join('')), /\/model \[model-id\]/);
+  assert.match(stripAnsi(out.join('')), /設定: モデルを選択/);
+  assert.ok(out.join('').includes('48;5;45'), 'selected row highlighted');
+
+  // Filtering by name and by description, case-insensitive.
+  tui._handleData('MO');
+  st = tui._paletteState();
+  assert.deepEqual(st.list.map((c) => c.name), ['model']);
+  tui._handleData('\x7f\x7f');
+  tui._handleData('設定');
+  st = tui._paletteState();
+  assert.deepEqual(st.list.map((c) => c.name), ['model', 'profile']);
+  tui._handleData('\x7f\x7f');
+
+  // Arrows and wheel move the selection, clamped.
+  tui._handleData('\x1b[B');
+  assert.equal(tui._paletteIndex, 1);
+  tui._handleData('\x1b[<65;10;5M');
+  assert.equal(tui._paletteIndex, 2);
+  tui._handleData('\x1b[A');
+  assert.equal(tui._paletteIndex, 1);
+
+  // Enter on an args command leaves "/model " in the input, palette closed.
+  tui._handleData('\r');
+  assert.equal(tui.input, '/model ');
+  assert.equal(tui._paletteState(), null);
+  assert.deepEqual(app.submitted, []);
+
+  // Esc closes the palette without clearing the input; typing reopens it.
+  tui._setInput('/pro');
+  assert.ok(tui._paletteState());
+  tui._performAction('escape');
+  assert.equal(tui._paletteState(), null);
+  assert.equal(tui.input, '/pro');
+  tui._handleData('f');
+  assert.ok(tui._paletteState());
+
+  // Hover moves the selection; click on a no-arg command runs it.
+  tui._setInput('/');
+  tui.render();
+  const g = tui._paletteGeom;
+  assert.ok(g && g.visibleCount === 5);
+  tui._handleData(`\x1b[<35;${g.left + 2};${g.listTop + 4}M`);
+  assert.equal(tui._paletteIndex, 4);
+  tui._handleData(`\x1b[<0;${g.left + 2};${g.listTop + 4}M`);
+  assert.deepEqual(app.submitted, ['/exit']);
+  assert.equal(tui.input, '');
+
+  // Space after the command name closes the palette (argument typing).
+  tui._setInput('/model gpt');
+  assert.equal(tui._paletteState(), null);
+  tui.shutdown();
+});
