@@ -256,7 +256,7 @@ class Tui {
     this.stdout.on('resize', this._onResize);
     process.on('SIGINT', this._onSig);
     process.on('SIGTERM', this._onSig);
-    let out = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>4;2m\x1b[>1u';
+    let out = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?2004h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[>4;2m\x1b[>1u';
     this.stdout.write(out);
     this.spinTimer = setInterval(() => {
       if (this.app.busy) this.scheduleRender();
@@ -284,7 +284,7 @@ class Tui {
       // ignore
     }
     try {
-      this.stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[>4;0m\x1b[<u\x1b[?1049l');
+      this.stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[>4;0m\x1b[<u\x1b[?1049l');
     } catch {
       // ignore
     }
@@ -591,6 +591,8 @@ class Tui {
         const dir = button & 3;
         if (dir === 0) action = 'wheelup';
         else if (dir === 1) action = 'wheeldown';
+      } else if ((button & 32) !== 0) {
+        action = 'hover'; // mouse motion (1003): follow the pointer in the picker
       } else if (button === 0 && m[4] === 'M') {
         action = 'click';
       }
@@ -777,6 +779,20 @@ class Tui {
     else this._setStatus(this.app.tabs && this.app.tabs.length <= 1 ? '最後のタブは閉じられません。' : '実行中のタブは閉じられません。', 1800);
   }
 
+  _handleHover() {
+    const mouse = this._lastMouse;
+    if (!mouse || !this.picker || !this._pickerGeom) return;
+    const g = this._pickerGeom;
+    if (mouse.y >= g.listTop && mouse.y < g.listTop + g.visibleCount && mouse.x >= g.left && mouse.x <= g.right) {
+      const idx = g.scroll + (mouse.y - g.listTop);
+      const list = this._pickerFiltered();
+      if (idx >= 0 && idx < list.length && idx !== this.picker.index) {
+        this.picker.index = idx;
+        this.scheduleRender();
+      }
+    }
+  }
+
   _handleClick() {
     const mouse = this._lastMouse;
     if (!mouse) return;
@@ -794,7 +810,8 @@ class Tui {
     }
     if (mouse.y === 2) {
       const region = this._tabRegions.find((r) => mouse.x >= r.x1 && mouse.x <= r.x2);
-      if (region) this._switchTab(region.index);
+      if (region && region.newTab) this._newTab();
+      else if (region) this._switchTab(region.index);
     }
   }
 
@@ -813,8 +830,10 @@ class Tui {
         this.picker.index = 0;
         this.scheduleRender();
       } else if (action === 'click') this._handleClick();
+      else if (action === 'hover') this._handleHover();
       return;
     }
+    if (action === 'hover') return;
     if (action === 'click') { this._handleClick(); return; }
     if (action === 'newtab') { this._newTab(); return; }
     if (action === 'closetab') { this._closeTab(); return; }
@@ -1120,7 +1139,7 @@ class Tui {
     const avail = Math.max(4, cols - displayWidth(right));
     let left = truncatePlain(text, avail, '…');
     const filler = Math.max(0, cols - displayWidth(left) - displayWidth(right));
-    const line = this.c(style, left) + this.c(bg, ' '.repeat(filler)) + (right ? this.c(`38;5;221;${bg}`, right) : '');
+    const line = this.c(style, left) + ' '.repeat(filler) + (right ? this.c(`38;5;221;${bg}`, right) : '');
     return padToWidth(line, cols);
   }
 
@@ -1135,11 +1154,14 @@ class Tui {
       const label = ` ${t.index + 1}: ${mark}${truncatePlain(t.title || '', 16)} `;
       return { ...t, label, width: displayWidth(label) + 1 };
     });
+    const plusLabel = ' + ';
+    const plusW = displayWidth(plusLabel) + 1;
     // Window around the active tab so it is always visible on narrow terminals.
+    // Reserve room for the trailing "+" (new tab) button.
     let start = 0;
     let end = segments.length;
     const totalW = () => segments.slice(start, end).reduce((n, s) => n + s.width, 0);
-    while (totalW() > cols && end - start > 1) {
+    while (totalW() + plusW > cols && end - start > 1) {
       const active = list.findIndex((t) => t.active);
       if (end - 1 > active && (active - start <= end - 1 - active)) end--;
       else if (start < active) start++;
@@ -1156,6 +1178,10 @@ class Tui {
       line += this.c(style, label) + this.c(bg, ' ');
       x += w + 1;
       if (x > cols) break;
+    }
+    if (x + displayWidth(plusLabel) - 1 <= cols) {
+      this._tabRegions.push({ newTab: true, x1: x, x2: x + displayWidth(plusLabel) - 1 });
+      line += this.c(`1;38;5;114;${bg}`, plusLabel) + this.c(bg, ' ');
     }
     const filler = Math.max(0, cols - displayWidth(line));
     return padToWidth(line + this.c(bg, ' '.repeat(filler)), cols);

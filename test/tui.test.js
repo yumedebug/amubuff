@@ -319,6 +319,10 @@ test('render draws header, log entries, input box and status without color', () 
   assert.match(plain, /入力/);
   assert.match(plain, /draft/);
   assert.match(plain, /待機中/);
+  // Status line filler must not carry a background (no long grey bar).
+  const statusLine = raw.split(/\r?\n/).find((l) => stripAnsi(l).includes('待機中'));
+  assert.ok(statusLine);
+  assert.ok(!/48;5;236m {5,}/.test(statusLine), 'no background-coloured filler after status text');
   assert.match(plain, /こんにちは世界/);
   assert.match(plain, /Wrote out\.txt/);
   // Rendered lines must not exceed terminal width (ignore escape sequences).
@@ -364,11 +368,13 @@ test('mouse wheel scrolls the log and mouse mode is enabled/restored', async () 
   // start() enables mouse reporting, shutdown() disables it again.
   const started = tui.start();
   assert.ok(out.join('').includes('\x1b[?1000h'));
+  assert.ok(out.join('').includes('\x1b[?1003h'), 'motion reporting for picker hover');
   assert.ok(out.join('').includes('\x1b[?1006h'));
   tui.shutdown();
   await started;
   const raw = out.join('');
   assert.ok(raw.includes('\x1b[?1006l'));
+  assert.ok(raw.includes('\x1b[?1003l'), 'motion reporting disabled on shutdown');
   assert.ok(raw.includes('\x1b[?1000l'));
 });
 
@@ -417,6 +423,25 @@ test('model picker: search filter, arrows, wheel, enter, esc, click', () => {
   tui._performAction('escape');
   assert.equal(tui.picker, null);
   assert.equal(app.chosenModel, 'openai/gpt-4o-mini');
+
+  // Hovering a row moves the selection (and its background highlight) to it.
+  tui.openModelPicker([{ id: 'a/one' }, { id: 'b/two' }, { id: 'c/three' }]);
+  out.length = 0;
+  tui.render();
+  let g2 = tui._pickerGeom;
+  tui._handleData(`\x1b[<35;${g2.left + 2};${g2.listTop + 2}M`); // motion, no button
+  assert.equal(tui.picker.index, 2);
+  out.length = 0;
+  tui.color = true;
+  tui.render();
+  tui.color = false;
+  const pickerRaw = out.join('');
+  assert.ok(pickerRaw.includes('48;5;45'), 'selected row has a background highlight');
+  assert.match(stripAnsi(pickerRaw), /› +c\/three/);
+  // Hover outside the list does not move the selection.
+  tui._handleData(`\x1b[<35;${g2.left + 2};${g2.listTop - 1}M`);
+  assert.equal(tui.picker.index, 2);
+  tui._performAction('escape');
 
   // Clicking a row confirms it.
   tui.openModelPicker([{ id: 'a/one' }, { id: 'b/two' }, { id: 'c/three' }]);
@@ -489,6 +514,17 @@ test('session tabs: Ctrl+T/W, Alt+number, Ctrl+Tab, click, per-tab input', () =>
   assert.ok(region);
   tui._handleData(`\x1b[<0;${region.x1 + 1};2M`);
   assert.equal(app.activeTabIndex, 1);
+
+  // The trailing "+" button opens a new tab on click.
+  tui.render();
+  assert.match(stripAnsi(out.join('')), /\+/, 'tab bar shows a + button');
+  const plus = tui._tabRegions.find((r) => r.newTab);
+  assert.ok(plus, '+ button region registered');
+  tui._handleData(`\x1b[<0;${plus.x1 + 1};2M`);
+  assert.equal(app.tabs.length, 3);
+  assert.equal(app.activeTabIndex, 2);
+  tui._handleData('\x17'); // close it again for the checks below
+  assert.equal(app.tabs.length, 2);
 
   // Ctrl+W closes the active tab; last tab cannot be closed.
   tui._handleData('\x17');
