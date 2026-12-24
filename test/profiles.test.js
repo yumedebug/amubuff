@@ -1,0 +1,72 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadProfiles, resolveProfile, filterToolNames } = require('../src/profiles');
+const { withTmpDir, writeFile } = require('./helpers');
+
+const SAMPLE = {
+  profiles: {
+    main: { model: 'model-a', readOnly: false, tools: [], denyTools: [], autoApprove: true },
+    guest: { model: 'model-b', readOnly: true, denyTools: ['grep'] },
+    limited: { model: 'model-c', tools: ['read', 'grep', 'bash'] },
+  },
+  routes: [
+    { channel: 'slack', sender: 'U123', profile: 'guest' },
+    { channel: 'slack', sender: 456, profile: 'limited' },
+    { channel: 'line', sender: 'U123', profile: 'main' },
+  ],
+};
+
+test('loadProfiles returns empty shape when the file is missing', withTmpDir((dir) => {
+  assert.deepEqual(loadProfiles(dir), { profiles: {}, routes: [] });
+}));
+
+test('loadProfiles reads .amubuff/profiles.json and normalizes shape', withTmpDir((dir) => {
+  writeFile(dir, '.amubuff/profiles.json', JSON.stringify(SAMPLE));
+  const data = loadProfiles(dir);
+  assert.equal(data.profiles.main.model, 'model-a');
+  assert.equal(data.routes.length, 3);
+
+  writeFile(dir, '.amubuff/profiles.json', JSON.stringify({ profiles: [], routes: 'nope' }));
+  assert.deepEqual(loadProfiles(dir), { profiles: {}, routes: [] });
+}));
+
+test('loadProfiles throws on invalid JSON instead of silently dropping profiles', withTmpDir((dir) => {
+  writeFile(dir, '.amubuff/profiles.json', '{not json');
+  assert.throws(() => loadProfiles(dir), /Invalid profiles file/);
+}));
+
+test('resolveProfile: explicit name wins, then channel+sender routes', () => {
+  assert.equal(resolveProfile(SAMPLE, { name: 'limited', channel: 'slack', sender: 'U123' }).name, 'limited');
+  assert.equal(resolveProfile(SAMPLE, { channel: 'slack', sender: 'U123' }).name, 'guest');
+  assert.equal(resolveProfile(SAMPLE, { channel: 'line', sender: 'U123' }).name, 'main');
+  // Sender comparison is string-based: numeric sender matches string route value and vice versa.
+  assert.equal(resolveProfile(SAMPLE, { channel: 'slack', sender: '456' }).name, 'limited');
+  assert.equal(resolveProfile(SAMPLE, { channel: 'slack', sender: 456 }).name, 'limited');
+  const guest = resolveProfile(SAMPLE, { channel: 'slack', sender: 'U123' });
+  assert.equal(guest.model, 'model-b');
+  assert.equal(guest.readOnly, true);
+});
+
+test('resolveProfile returns null when nothing matches', () => {
+  assert.equal(resolveProfile(SAMPLE, { channel: 'slack', sender: 'nobody' }), null);
+  assert.equal(resolveProfile(SAMPLE, { channel: 'discord', sender: 'U123' }), null);
+  assert.equal(resolveProfile(SAMPLE, { name: 'missing', channel: 'slack', sender: 'U123' }), null);
+  assert.equal(resolveProfile({ profiles: {}, routes: [] }, {}), null);
+  assert.equal(resolveProfile(null, {}), null);
+});
+
+test('filterToolNames applies allowlist, denylist, and readOnly', () => {
+  const all = ['read', 'write', 'edit', 'bash', 'grep', 'glob', 'task', 'mcp__srv__tool'];
+  assert.deepEqual(filterToolNames(all, null), all);
+  assert.deepEqual(filterToolNames(all, SAMPLE.profiles.main), all, 'empty tools list means no allowlist');
+  assert.deepEqual(filterToolNames(all, SAMPLE.profiles.limited), ['read', 'bash', 'grep']);
+  assert.deepEqual(
+    filterToolNames(all, SAMPLE.profiles.guest),
+    ['read', 'glob'],
+    'readOnly drops write/edit/bash/task/mcp__*, denyTools drops grep'
+  );
+  assert.deepEqual(filterToolNames(all, { tools: ['read'], denyTools: ['read'] }), []);
+  assert.deepEqual(filterToolNames('nope', SAMPLE.profiles.guest), []);
+});

@@ -221,12 +221,14 @@ class ApiLLM {
   }
 
   _headers() {
-    return {
-      Authorization: `Bearer ${this.config.apiKey}`,
+    const headers = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream, application/json',
       'User-Agent': `amubuff/${this.config.version || '0.0.0'}`,
     };
+    // Local servers (Ollama / llama.cpp) often need no key: omit the header.
+    if (this.config.apiKey) headers.Authorization = `Bearer ${this.config.apiKey}`;
+    return headers;
   }
 
   async _backoff(attempt, signal, onRetry, message) {

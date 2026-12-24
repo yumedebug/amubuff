@@ -46,8 +46,8 @@ test('registry exposes the built-in tools with expected permission categories', 
   assert.ok(defs.length >= 9);
   assert.ok(defs.every((d) => d.type === 'function' && d.function.name && d.function.parameters));
   assert.equal(reg.openAiDefinitions(['read', 'grep']).length, 2);
-  assert.deepEqual(SUBAGENT_TOOLS.explore, ['read', 'grep', 'glob']);
-  assert.deepEqual(SUBAGENT_TOOLS.review, ['read', 'grep', 'glob']);
+  assert.deepEqual(SUBAGENT_TOOLS.explore, ['read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search', 'web_search', 'web_fetch']);
+  assert.deepEqual(SUBAGENT_TOOLS.review, ['read', 'grep', 'glob', 'repo_map', 'code_search']);
   assert.ok(SUBAGENT_TOOLS.general.includes('write') && SUBAGENT_TOOLS.general.includes('bash'));
 });
 

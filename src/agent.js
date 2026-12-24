@@ -46,7 +46,10 @@ class Agent {
     this.session = options.session;
     this.store = options.store || null;
     this.mcp = options.mcp || null;
-    this.registry = options.registry || createRegistry({ mcp: this.mcp });
+    this.registry = options.registry || createRegistry({ mcp: this.mcp, plugins: options.plugins || null });
+    this.profile = options.profile || (this.config && this.config.profile) || null;
+    this.planMode = false;
+    this._memoryCache = undefined;
     this.llm = options.llm || (this.config.mock ? new MockLLM(this.config) : new ApiLLM(this.config));
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
     this.requestPermission = options.requestPermission || null;
@@ -489,8 +492,37 @@ class Agent {
     return Math.max(1024, Math.min(Math.floor(c * this.config.compactThreshold), c - reserve));
   }
 
+  _effectiveAllowedTools(opts) {
+    if (opts && opts.allowedTools) return opts.allowedTools;
+    let names = null;
+    if (this.profile) {
+      try {
+        const { filterToolNames } = require('./profiles');
+        names = filterToolNames(this.registry.names(), this.profile);
+      } catch { names = null; }
+    }
+    if (this.planMode && !(opts && opts.subagent)) {
+      const readOnly = ['read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search', 'skill_list', 'skill_load', 'web_search', 'web_fetch', 'todoread', 'view_image'];
+      names = names ? names.filter((n) => readOnly.includes(n)) : readOnly.filter((n) => this.registry.has(n));
+    }
+    return names;
+  }
+
   _toolDefs(opts) {
-    return this.registry.openAiDefinitions(opts && opts.allowedTools ? opts.allowedTools : null);
+    return this.registry.openAiDefinitions(this._effectiveAllowedTools(opts));
+  }
+
+  _memoryText() {
+    if (this._memoryCache !== undefined) return this._memoryCache;
+    try {
+      const { MemoryStore, defaultMemoryDir } = require('./memory');
+      const store = new MemoryStore({ dir: this.config.memoryDir || defaultMemoryDir(this.config.env, this.config.home) });
+      const text = store.readLongTerm();
+      this._memoryCache = text ? text.slice(0, 8000) : '';
+    } catch {
+      this._memoryCache = '';
+    }
+    return this._memoryCache;
   }
 
   _estimateContext(messages, opts) {
@@ -542,6 +574,9 @@ class Agent {
         '- Conversation history may be compacted into a summary. Treat the summary as earlier context and continue seamlessly.',
       ].join('\n'),
       `Current todo list:\n${todoText}`,
+      this._memoryText() ? `Persistent memory (MEMORY.md):\n${this._memoryText()}` : '',
+      this.profile ? `Active profile: ${this.profile.name || 'custom'}${this.profile.readOnly ? ' (read-only: do not attempt file writes or shell commands)' : ''}` : '',
+      this.planMode ? 'PLAN MODE: Investigate with read-only tools and present a concrete plan. Do NOT modify files or run mutating commands. End by asking the user to approve the plan (they can run /plan approve).' : '',
       instructions ? `Project instructions (AGENTS.md / AMUBUFF.md):\n${instructions}` : '',
     ]
       .filter(Boolean)
@@ -852,8 +887,9 @@ class Agent {
       this._appendToolResult(messages, id, result, opts, { name, ok: false });
       return;
     }
-    if (opts.allowedTools && !opts.allowedTools.includes(name)) {
-      const result = `Error: tool "${name}" is not available to this subagent. Allowed tools: ${opts.allowedTools.join(', ')}`;
+    const effectiveAllowed = this._effectiveAllowedTools(opts);
+    if (effectiveAllowed && !effectiveAllowed.includes(name)) {
+      const result = `Error: tool "${name}" is not available${this.planMode ? ' in plan mode' : ' to this subagent/profile'}. Allowed tools: ${effectiveAllowed.join(', ')}`;
       this._appendToolResult(messages, id, result, opts, { name, ok: false });
       return;
     }
@@ -897,9 +933,15 @@ class Agent {
 
     let result;
     let ok = true;
+    let images = null;
     try {
       const raw = await desc.execute(args, ctx);
-      result = typeof raw === 'string' ? raw : JSON.stringify(raw);
+      if (raw && typeof raw === 'object' && Array.isArray(raw.__amubuff_images)) {
+        images = raw.__amubuff_images;
+        result = String(raw.text || 'Image attached.');
+      } else {
+        result = typeof raw === 'string' ? raw : JSON.stringify(raw);
+      }
     } catch (err) {
       if (isAbortError(err)) {
         result = 'Aborted by user. The action was not executed.';
@@ -911,6 +953,17 @@ class Agent {
     }
     if (/^Error:/.test(result)) ok = false;
     this._appendToolResult(messages, id, result, opts, { name, ok });
+    if (images && images.length) {
+      // Vision: attach as a user message with image_url parts (OpenAI format).
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Attached image from view_image tool:' },
+          ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+        ],
+      });
+      if (!opts.subagent) this._persist();
+    }
   }
 
   async _runSubagent(params, parentOpts) {

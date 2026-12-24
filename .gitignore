@@ -18,3 +18,4 @@ Thumbs.db
 *.swo
 .idea/
 .vscode/
+.amubuff/channels.json

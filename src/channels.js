@@ -1,0 +1,397 @@
+'use strict';
+
+// Channel integrations (Telegram / Discord / Slack / LINE) for the daemon.
+//
+// Zero dependencies: only node:crypto and the global fetch (injectable via
+// fetchImpl so tests never touch the network).
+//
+// Config shape:
+//   {
+//     telegram: { token, allowFrom: [] },          // bot token; allowFrom = user/chat ids or usernames
+//     discord:  { webhookUrl },                    // incoming webhook URL (send) + webhook payloads (receive)
+//     slack:    { webhookUrl },                    // incoming webhook URL (send) + webhook payloads (receive)
+//     line:     { channelAccessToken, channelSecret },
+//   }
+// A channel with missing credentials is simply disabled; send methods then
+// resolve to { ok: false, error: 'not configured' } instead of throwing.
+//
+// NOTE: real Telegram / Discord / Slack / LINE endpoints are unverified
+// against the live services; behaviour is covered by fake-fetch unit tests.
+
+const crypto = require('crypto');
+
+const TELEGRAM_API_BASE = 'https://api.telegram.org';
+const LINE_API_BASE = 'https://api.line.me/v2/bot/message';
+
+const NOT_CONFIGURED = Object.freeze({ ok: false, error: 'not configured' });
+
+// Verify a LINE webhook signature: base64(HMAC-SHA256(rawBody, secret)).
+// rawBody must be the exact request body (string or Buffer), not re-serialised
+// JSON, or the HMAC will not match.
+function verifyLineSignature(rawBody, signature, secret) {
+  if (!secret || !signature) return false;
+  const body = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody ?? ''), 'utf8');
+  const expected = crypto.createHmac('sha256', secret).update(body).digest();
+  let actual;
+  try {
+    actual = Buffer.from(String(signature), 'base64');
+  } catch {
+    return false;
+  }
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function headerValue(headers, name) {
+  if (!headers) return undefined;
+  if (typeof headers.get === 'function') return headers.get(name) || undefined;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) {
+      const v = headers[key];
+      return Array.isArray(v) ? v[0] : v;
+    }
+  }
+  return undefined;
+}
+
+function parseBody(rawBody) {
+  if (rawBody == null) return null;
+  if (typeof rawBody === 'object' && !Buffer.isBuffer(rawBody)) return rawBody;
+  const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class Channels {
+  constructor({ config = {}, onMessage = null, fetchImpl = fetch, log = null } = {}) {
+    this.config = config || {};
+    this.onMessage = onMessage;
+    this.fetchImpl = fetchImpl;
+    this.log = typeof log === 'function' ? log : () => {};
+    this._polling = null; // { stopped, controller, promise, offset }
+  }
+
+  // --- configuration -------------------------------------------------------
+
+  _telegram() {
+    const c = this.config.telegram || {};
+    return c.token ? c : null;
+  }
+
+  _discord() {
+    const c = this.config.discord || {};
+    return c.webhookUrl ? c : null;
+  }
+
+  _slack() {
+    const c = this.config.slack || {};
+    return c.webhookUrl ? c : null;
+  }
+
+  _line() {
+    const c = this.config.line || {};
+    return c.channelAccessToken ? c : null;
+  }
+
+  enabledChannels() {
+    const enabled = [];
+    if (this._telegram()) enabled.push('telegram');
+    if (this._discord()) enabled.push('discord');
+    if (this._slack()) enabled.push('slack');
+    if (this._line()) enabled.push('line');
+    return enabled;
+  }
+
+  isEnabled(channel) {
+    return this.enabledChannels().includes(channel);
+  }
+
+  // --- sending -------------------------------------------------------------
+
+  async _post(url, payload, headers = {}) {
+    let res;
+    try {
+      res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+    const status = res && typeof res.status === 'number' ? res.status : 0;
+    const ok = res && typeof res.ok === 'boolean' ? res.ok : status >= 200 && status < 300;
+    let data = null;
+    try {
+      if (res && typeof res.json === 'function') data = await res.json();
+    } catch {
+      data = null; // e.g. Discord/Slack webhooks reply with plain text
+    }
+    if (!ok) {
+      const detail = data && (data.description || data.message || data.error);
+      return { ok: false, status, error: detail || `HTTP ${status}`, data };
+    }
+    return { ok: true, status, data };
+  }
+
+  async sendTelegram(chatId, text) {
+    const c = this._telegram();
+    if (!c) return { ...NOT_CONFIGURED };
+    return this._post(`${TELEGRAM_API_BASE}/bot${c.token}/sendMessage`, {
+      chat_id: chatId,
+      text: String(text ?? ''),
+    });
+  }
+
+  async sendDiscord(text) {
+    const c = this._discord();
+    if (!c) return { ...NOT_CONFIGURED };
+    return this._post(c.webhookUrl, { content: String(text ?? '') });
+  }
+
+  async sendSlack(text) {
+    const c = this._slack();
+    if (!c) return { ...NOT_CONFIGURED };
+    return this._post(c.webhookUrl, { text: String(text ?? '') });
+  }
+
+  async sendLine(to, text) {
+    const c = this._line();
+    if (!c) return { ...NOT_CONFIGURED };
+    return this._post(
+      `${LINE_API_BASE}/push`,
+      { to, messages: [{ type: 'text', text: String(text ?? '') }] },
+      { authorization: `Bearer ${c.channelAccessToken}` },
+    );
+  }
+
+  async replyLine(replyToken, text) {
+    const c = this._line();
+    if (!c) return { ...NOT_CONFIGURED };
+    return this._post(
+      `${LINE_API_BASE}/reply`,
+      { replyToken, messages: [{ type: 'text', text: String(text ?? '') }] },
+      { authorization: `Bearer ${c.channelAccessToken}` },
+    );
+  }
+
+  // Convenience router used by the daemon to answer an inbound message.
+  async reply(message, text) {
+    if (!message) return { ok: false, error: 'no message' };
+    switch (message.channel) {
+      case 'telegram':
+        return this.sendTelegram(message.chatId ?? message.replyToken ?? message.sender, text);
+      case 'discord':
+        return this.sendDiscord(text);
+      case 'slack':
+        return this.sendSlack(text);
+      case 'line':
+        return message.replyToken
+          ? this.replyLine(message.replyToken, text)
+          : this.sendLine(message.sender, text);
+      default:
+        return { ok: false, error: `unknown channel: ${message.channel}` };
+    }
+  }
+
+  // --- receiving (webhooks) ------------------------------------------------
+
+  async _emit(message) {
+    if (typeof this.onMessage !== 'function') return false;
+    await this.onMessage(message);
+    return true;
+  }
+
+  // Handle an inbound webhook. Returns { ok, handled } where handled is the
+  // number of messages passed to onMessage. Never throws for bad input.
+  async handleWebhook(channel, { headers = {}, rawBody = '' } = {}) {
+    try {
+      switch (channel) {
+        case 'discord':
+        case 'slack':
+          return await this._handleGenericWebhook(channel, rawBody);
+        case 'line':
+          return await this._handleLineWebhook(headers, rawBody);
+        case 'telegram':
+          return await this._handleTelegramWebhook(rawBody);
+        default:
+          return { ok: false, handled: 0, error: `unknown channel: ${channel}` };
+      }
+    } catch (err) {
+      this.log(`[channels] ${channel} webhook error: ${err && err.message ? err.message : err}`);
+      return { ok: false, handled: 0, error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  // Discord/Slack style payloads: { content|text, username|user_name, user_id }.
+  async _handleGenericWebhook(channel, rawBody) {
+    const body = parseBody(rawBody);
+    if (!body) return { ok: false, handled: 0, error: 'invalid JSON' };
+    const text = body.content ?? body.text;
+    if (typeof text !== 'string' || text === '') {
+      return { ok: false, handled: 0, error: 'no text' };
+    }
+    const sender = body.user_id ?? body.username ?? body.user_name ?? null;
+    const handled = (await this._emit({ channel, sender, text, replyToken: null })) ? 1 : 0;
+    return { ok: true, handled };
+  }
+
+  async _handleLineWebhook(headers, rawBody) {
+    const c = this.config.line || {};
+    if (c.channelSecret) {
+      const signature = headerValue(headers, 'x-line-signature');
+      if (!verifyLineSignature(rawBody, signature, c.channelSecret)) {
+        return { ok: false, handled: 0, error: 'invalid signature' };
+      }
+    }
+    const body = parseBody(rawBody);
+    if (!body || !Array.isArray(body.events)) {
+      return { ok: false, handled: 0, error: 'invalid JSON' };
+    }
+    let handled = 0;
+    for (const event of body.events) {
+      if (!event || event.type !== 'message') continue;
+      const msg = event.message || {};
+      if (msg.type !== 'text' || typeof msg.text !== 'string') continue;
+      const source = event.source || {};
+      const sender = source.userId ?? source.groupId ?? source.roomId ?? null;
+      if (await this._emit({
+        channel: 'line',
+        sender,
+        text: msg.text,
+        replyToken: event.replyToken ?? null,
+      })) handled++;
+    }
+    return { ok: true, handled };
+  }
+
+  async _handleTelegramWebhook(rawBody) {
+    const body = parseBody(rawBody);
+    const msg = body && (body.message || body.edited_message);
+    if (!msg || typeof msg.text !== 'string') {
+      return { ok: false, handled: 0, error: 'no text' };
+    }
+    if (!this._telegramAllowed(msg)) return { ok: true, handled: 0 };
+    const chatId = msg.chat && msg.chat.id;
+    const handled = (await this._emit({
+      channel: 'telegram',
+      sender: (msg.from && msg.from.id) ?? chatId ?? null,
+      text: msg.text,
+      replyToken: chatId ?? null,
+      chatId: chatId ?? null,
+    })) ? 1 : 0;
+    return { ok: true, handled };
+  }
+
+  _telegramAllowed(msg) {
+    const c = this.config.telegram || {};
+    const allowFrom = Array.isArray(c.allowFrom) ? c.allowFrom : [];
+    if (allowFrom.length === 0) return true;
+    const candidates = [
+      msg.from && msg.from.id,
+      msg.from && msg.from.username,
+      msg.chat && msg.chat.id,
+    ].filter((v) => v !== undefined && v !== null).map(String);
+    return allowFrom.map(String).some((allowed) => candidates.includes(allowed));
+  }
+
+  // --- Telegram long polling -----------------------------------------------
+
+  // Starts the getUpdates loop. Returns a promise that resolves when the loop
+  // stops (via stopTelegramPolling). Safe to call when already polling.
+  startTelegramPolling({ timeoutSec = 25, retryDelayMs = 1000, idleDelayMs = 0 } = {}) {
+    if (this._polling) return this._polling.promise;
+    const c = this._telegram();
+    if (!c) {
+      this.log('[channels] telegram polling not started: not configured');
+      return Promise.resolve(false);
+    }
+    const state = { stopped: false, controller: null, offset: 0, promise: null };
+    state.promise = this._pollLoop(c, state, { timeoutSec, retryDelayMs, idleDelayMs })
+      .catch((err) => this.log(`[channels] telegram polling stopped: ${err && err.message ? err.message : err}`))
+      .finally(() => {
+        if (this._polling === state) this._polling = null;
+      });
+    this._polling = state;
+    return state.promise;
+  }
+
+  async _pollLoop(c, state, { timeoutSec, retryDelayMs, idleDelayMs }) {
+    while (!state.stopped) {
+      let updates = null;
+      try {
+        state.controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const res = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${c.token}/getUpdates`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ offset: state.offset, timeout: timeoutSec }),
+          signal: state.controller ? state.controller.signal : undefined,
+        });
+        const data = res && typeof res.json === 'function' ? await res.json() : null;
+        if (data && data.ok && Array.isArray(data.result)) {
+          updates = data.result;
+        } else if (!state.stopped) {
+          this.log(`[channels] telegram getUpdates failed: ${(data && data.description) || (res && res.status)}`);
+        }
+      } catch (err) {
+        if (state.stopped) break;
+        this.log(`[channels] telegram getUpdates error: ${err && err.message ? err.message : err}`);
+      }
+      if (state.stopped) break;
+      if (updates === null) {
+        await sleep(retryDelayMs);
+        continue;
+      }
+      for (const update of updates) {
+        if (update && typeof update.update_id === 'number') {
+          state.offset = Math.max(state.offset, update.update_id + 1);
+        }
+        const msg = update && (update.message || update.edited_message);
+        if (!msg || typeof msg.text !== 'string') continue;
+        if (!this._telegramAllowed(msg)) {
+          this.log('[channels] telegram message ignored: sender not in allowFrom');
+          continue;
+        }
+        const chatId = msg.chat && msg.chat.id;
+        try {
+          await this._emit({
+            channel: 'telegram',
+            sender: (msg.from && msg.from.id) ?? chatId ?? null,
+            text: msg.text,
+            replyToken: chatId ?? null,
+            chatId: chatId ?? null,
+          });
+        } catch (err) {
+          this.log(`[channels] telegram onMessage error: ${err && err.message ? err.message : err}`);
+        }
+      }
+      if (updates.length === 0 && idleDelayMs > 0) await sleep(idleDelayMs);
+    }
+    return true;
+  }
+
+  // Stops the polling loop; resolves once it has exited.
+  async stopTelegramPolling() {
+    const state = this._polling;
+    if (!state) return false;
+    state.stopped = true;
+    if (state.controller) {
+      try { state.controller.abort(); } catch { /* ignore */ }
+    }
+    await state.promise;
+    return true;
+  }
+
+  get telegramPolling() {
+    return Boolean(this._polling);
+  }
+}
+
+module.exports = { Channels, verifyLineSignature };

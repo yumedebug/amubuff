@@ -8,7 +8,7 @@ const { expandCustomCommand } = require('./config');
 const { saveModelSetting } = require('./config');
 const { runUpdate } = require('./update');
 
-const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'update', 'exit', 'quit'];
+const BUILTIN_COMMANDS = ['help', 'model', 'clear', 'resume', 'cost', 'todos', 'compact', 'update', 'plan', 'memory', 'skills', 'profile', 'export', 'exit', 'quit'];
 
 const PRICE_SOURCE_LABELS = {
   env: '環境変数 AMUBUFF_*_PRICE',
@@ -70,11 +70,32 @@ class App {
     this._updateRunner = typeof options.updateRunner === 'function' ? options.updateRunner : runUpdate;
     this._debugLines = [];
 
+    // Local plugins (.amubuff/plugins/*.js) and profile (.amubuff/profiles.json)
+    this.plugins = { plugins: [], tools: [], commands: {}, errors: [] };
+    try {
+      const { loadPlugins } = require('./plugins');
+      this.plugins = loadPlugins(this.config.cwd);
+    } catch { /* plugins module optional */ }
+    this.pluginCommands = this.plugins.commands || {};
+    let profile = null;
+    try {
+      const { loadProfiles, resolveProfile } = require('./profiles');
+      const data = loadProfiles(this.config.cwd);
+      if (this.config.profileName) profile = resolveProfile(data, { name: this.config.profileName });
+      this._profilesData = data;
+    } catch { this._profilesData = { profiles: {}, routes: [] }; }
+    if (profile && profile.model && !this.config.explicitModel) {
+      this.config.model = profile.model;
+      this.session.model = profile.model;
+    }
+
     this.agent = new Agent({
       config: this.config,
       session: this.session,
       store: this.store,
       mcp: this.mcp,
+      plugins: this.plugins,
+      profile,
       onEvent: (ev) => this._handleEvent(ev),
       requestPermission: (req) => this._requestPermission(req),
       debug: (message) => this._debug(message),
@@ -140,6 +161,23 @@ class App {
         text: `プロジェクト指示を読み込みました: ${c.instructionFiles.map((f) => f.name).join(', ')}`,
       });
     }
+    if (this.plugins.plugins.length) {
+      this.addEntry({
+        type: 'info',
+        kind: 'plugins',
+        text: `プラグイン: ${this.plugins.plugins.map((p) => p.name).join(', ')}`,
+      });
+    }
+    for (const e of this.plugins.errors || []) {
+      this.addError(`プラグイン読み込みエラー (${e.file}): ${e.message}`);
+    }
+    if (this.agent.profile) {
+      this.addEntry({
+        type: 'info',
+        kind: 'profile',
+        text: `プロファイル: ${this.agent.profile.name}${this.agent.profile.readOnly ? '（読み取り専用）' : ''}`,
+      });
+    }
     if (c.customCommands.size) {
       this.addEntry({
         type: 'info',
@@ -176,7 +214,7 @@ class App {
         (async () => {
           try {
             await this.mcp.start();
-            this.agent.registry = createRegistry({ mcp: this.mcp });
+            this.agent.registry = createRegistry({ mcp: this.mcp, plugins: this.plugins });
             for (const note of this.mcp.notes) this.addInfo(note, 'mcp');
             for (const error of this.mcp.errors) this.addError(`MCP: ${error}`);
           } catch (err) {
@@ -631,11 +669,27 @@ class App {
           return await this._cmdCompact();
         case 'update':
           return await this._cmdUpdate();
+        case 'plan':
+          return await this._cmdPlan(args);
+        case 'memory':
+          return this._cmdMemory(args);
+        case 'skills':
+          return this._cmdSkills(args);
+        case 'profile':
+          return this._cmdProfile(args);
+        case 'export':
+          return this._cmdExport(args);
         case 'exit':
         case 'quit':
           if (typeof this.onExit === 'function') this.onExit();
           return;
         default: {
+          const pluginCmd = this.pluginCommands && this.pluginCommands[name];
+          if (pluginCmd) {
+            const expanded = expandCustomCommand(String(pluginCmd), args);
+            await this.sendUserMessage(`/${name}${args ? ' ' + args : ''}`, expanded);
+            return;
+          }
           const custom = this.config.customCommands.get(name);
           if (custom) {
             const expanded = expandCustomCommand(custom.template, args);
@@ -655,6 +709,111 @@ class App {
     }
   }
 
+
+  async _cmdPlan(args) {
+    const arg = (args || '').trim().toLowerCase();
+    if (arg === 'approve' || arg === 'go') {
+      if (!this.agent.planMode) {
+        this.addInfo('プランモードではありません。/plan on で開始できます。', 'plan');
+        return;
+      }
+      this.agent.planMode = false;
+      this.addInfo('計画を承認しました。実行に移ります。', 'plan');
+      await this.sendUserMessage('/plan approve', 'The plan above is approved. Execute it now, step by step, verifying as you go.');
+      return;
+    }
+    if (arg === 'off') {
+      this.agent.planMode = false;
+      this.addInfo('プランモードを終了しました。', 'plan');
+      return;
+    }
+    this.agent.planMode = true;
+    this.addInfo('プランモード開始: 読み取り専用で調査して計画を出します。承認は /plan approve、終了は /plan off。', 'plan');
+  }
+
+  _memoryStore() {
+    const { MemoryStore, defaultMemoryDir } = require('./memory');
+    const store = new MemoryStore({ dir: this.config.memoryDir || defaultMemoryDir(this.config.env, this.config.home) });
+    store.ensure();
+    return store;
+  }
+
+  _cmdMemory(args) {
+    const store = this._memoryStore();
+    const arg = (args || '').trim();
+    if (arg.startsWith('add ')) {
+      store.appendLongTerm(arg.slice(4).trim());
+      this.agent._memoryCache = undefined;
+      this.addInfo('MEMORY.md に保存しました。', 'memory');
+      return;
+    }
+    if (arg) {
+      const hits = store.search(arg, { limit: 8 });
+      this.addInfo(hits.length ? hits.map((h) => `[${h.source}] ${h.snippet}`).join('\n') : 'メモリに一致なし。', 'memory');
+      return;
+    }
+    const text = store.readLongTerm();
+    this.addInfo(text ? `MEMORY.md:\n${text.slice(0, 4000)}` : 'MEMORY.md は空です。/memory add <文> で保存できます。', 'memory');
+  }
+
+  _cmdSkills(args) {
+    const store = this._memoryStore();
+    const parts = (args || '').trim().split(/\s+/).filter(Boolean);
+    if ((parts[0] === 'enable' || parts[0] === 'disable') && parts[1]) {
+      store.setSkillEnabled(parts[1], parts[0] === 'enable');
+      this.addInfo(`スキル ${parts[1]} を${parts[0] === 'enable' ? '有効化' : '無効化'}しました。`, 'skills');
+      return;
+    }
+    const skills = store.listSkills();
+    this.addInfo(
+      skills.length
+        ? skills.map((s) => `${s.enabled === false ? '(disabled) ' : ''}${s.name}: ${s.description || ''}`).join('\n')
+        : '保存済みスキルはありません（skill_save ツールで保存できます）。',
+      'skills'
+    );
+  }
+
+  _cmdProfile(args) {
+    const { loadProfiles, resolveProfile } = require('./profiles');
+    const data = loadProfiles(this.config.cwd);
+    const name = (args || '').trim();
+    if (!name) {
+      const names = Object.keys(data.profiles || {});
+      const current = this.agent.profile ? this.agent.profile.name : '(なし)';
+      this.addInfo(
+        `現在のプロファイル: ${current}\n定義済み: ${names.length ? names.join(', ') : '(なし。 .amubuff/profiles.json で定義)'}`,
+        'profile'
+      );
+      return;
+    }
+    if (name === 'off' || name === 'none') {
+      this.agent.profile = null;
+      this.addInfo('プロファイルを解除しました。', 'profile');
+      return;
+    }
+    const profile = resolveProfile(data, { name });
+    if (!profile) {
+      this.addError(`プロファイルが見つかりません: ${name}`);
+      return;
+    }
+    this.agent.profile = profile;
+    if (profile.model) {
+      this.agent.setModel(profile.model);
+      this.session.model = profile.model;
+    }
+    this.addInfo(`プロファイル切替: ${profile.name}${profile.readOnly ? '（読み取り専用）' : ''}${profile.model ? ' model=' + profile.model : ''}`, 'profile');
+  }
+
+  _cmdExport(args) {
+    const fs = require('fs');
+    const path = require('path');
+    const { exportSession } = require('./pi');
+    const target = (args || '').trim() || path.join(this.config.cwd, `amubuff-session-${this.session.id}.jsonl`);
+    const abs = path.isAbsolute(target) ? target : path.join(this.config.cwd, target);
+    fs.writeFileSync(abs, exportSession(this.session), 'utf8');
+    this.addInfo(`セッションを書き出しました: ${abs}（pi形式JSONL、実機互換は未検証）`, 'export');
+  }
+
   _cmdHelp() {
     const custom = Array.from(this.config.customCommands.values());
     const lines = [
@@ -669,6 +828,11 @@ class App {
       '  /todos             Todo リストを表示',
       '  /compact           会話履歴を今すぐ要約して圧縮',
       '  /update            amubuff 本体を最新版に更新（git pull --ff-only）',
+      '  /plan [on|off|approve]  プランモード切替。approve で計画を実行に移す',
+      '  /memory [検索語]   永続メモリ表示・検索。/memory add <文> で保存',
+      '  /skills            保存済みスキル一覧。/skills enable|disable <名前>',
+      '  /profile [名前]    プロファイル表示・切替（.amubuff/profiles.json）',
+      '  /export [path]     セッションを pi 形式 JSONL で書き出し',
       '  /exit, /quit       終了',
     ];
     if (custom.length) {

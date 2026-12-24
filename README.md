@@ -258,6 +258,11 @@ amubuff [options] [prompt]
 | `/todos` | 現在の Todo リストを表示 |
 | `/compact` | 会話履歴を今すぐ要約して圧縮 |
 | `/update` | amubuff 本体を最新版に更新（インストール先で `git pull --ff-only`。更新後は再起動が必要） |
+| `/plan [on\|off\|approve]` | プランモード切替・承認 |
+| `/memory [検索語]` | 永続メモリ表示・検索（`add <文>` で保存） |
+| `/skills` | スキル一覧・有効化/無効化 |
+| `/profile [名前]` | プロファイル表示・切替 |
+| `/export [path]` | セッションをpi形式JSONLで書き出し |
 | `/exit` / `/quit` | 終了 |
 | `/<カスタムコマンド>` | `.amubuff/commands/*.md` のテンプレートを展開して送信 |
 
@@ -397,6 +402,117 @@ general テストを書いて
 
 TUI で `write` / `edit` / `bash` を実行すると実際に権限確認と差分プレビューが発生し、許可した場合のみファイル変更・コマンド実行が行われます。
 
+## 拡張機能（mochibuff相当）
+
+### BYOK: Ollama / llama.cpp（APIキー不要のローカルサーバー）
+
+OpenAI互換なら何でも使えます。ローカルサーバーはキーなしで起動できます
+（`localhost` / `127.0.0.1` のURLは自動でキー不要扱い。それ以外でキーを省く場合は `AMUBUFF_NO_KEY=1`）。
+
+```bash
+# Ollama
+ollama serve
+AMUBUFF_BASE_URL=http://localhost:11434/v1 AMUBUFF_MODEL=qwen3:8b amubuff
+
+# llama.cpp (llama-server)
+llama-server -m model.gguf --port 8080
+AMUBUFF_BASE_URL=http://127.0.0.1:8080/v1 AMUBUFF_MODEL=local amubuff
+```
+
+### 常駐デーモン（heartbeat / cron / キュー / inbox / Webhook / UI）
+
+```bash
+amubuff daemon start     # バックグラウンド起動
+amubuff daemon status
+amubuff daemon stop
+amubuff daemon run       # フォアグラウンド（systemd等向け）
+```
+
+- HTTP APIは `127.0.0.1:18790`（`AMUBUFF_DAEMON_PORT` で変更）。`GET /` がコントロールUI（チャット/状態/ログ）、
+  `GET /status`、`POST /api/chat {text}` 同期実行、`POST /message {text}` キュー投入、
+  `POST /webhook` 任意JSONをタスク化、`GET /api/tasks`、`GET /api/logs`
+- `AMUBUFF_GATEWAY_TOKEN` を設定すると POST に `Authorization: Bearer <token>` が必須になります
+- heartbeat: `~/.config/amubuff/workspace/HEARTBEAT.md` の内容を定期実行（結果に `HEARTBEAT_OK` を含めば静かにログのみ）
+- cron: `amubuff cron add "daily 07:00" "朝の確認"` / `amubuff cron list` / `amubuff cron remove <id>`。
+  スケジュールは5フィールドcron（`0 7 * * *`）と簡易形式（`every 30m`、`daily 07:00`、`weekly mon 09:00`）対応
+- キュー/inbox: `amubuff queue add "タスク"`、`~/.config/amubuff/inbox/*.md` にファイルを置くと自動投入され `inbox/done/` へ移動
+- デーモン経由の書き込み・bashは既定で拒否されます。許可するには `AMUBUFF_DAEMON_AUTO_APPROVE=1`
+  （またはプロファイルの `autoApprove: true`）。信頼できる環境でのみ有効化してください
+- データ置き場は `AMUBUFF_HOME`（既定 `~/.config/amubuff`）
+
+### チャネル連携（Telegram / Discord / Slack / LINE）
+
+未設定チャネルは無効のままです。設定は環境変数か `.amubuff/channels.json`（秘密情報は環境変数推奨）。
+
+```bash
+export TELEGRAM_BOT_TOKEN=...        # Bot API long-polling で受信し返信
+export DISCORD_WEBHOOK_URL=...       # incoming webhook へ送信
+export SLACK_WEBHOOK_URL=...
+export LINE_CHANNEL_ACCESS_TOKEN=...
+export LINE_CHANNEL_SECRET=...       # 署名検証に使用
+amubuff daemon start
+```
+
+受信webhookはデーモンの `POST /channels/discord` / `/channels/slack` / `/channels/line` で受けます
+（LINEは署名検証付き）。実サービスとの接続は未検証です（コードとフェイクでのテストまで）。
+
+### 永続メモリとスキル
+
+- `~/.config/amubuff/workspace/MEMORY.md`（長期メモリ、システムプロンプトに自動注入）と
+  `memory/YYYY-MM-DD.md`（日次ノート）。検索はキーワード＋BM25風スコア＋新しさのハイブリッド
+- ツール: `memory_search` / `memory_write`、`skill_save` / `skill_list` / `skill_load`
+  （スキルは `workspace/skills/<名前>/SKILL.md`）
+- CLI: `amubuff memory [検索語]`、`amubuff memory add "文"`、`amubuff skills [enable|disable <名前>]`
+- TUI: `/memory`、`/skills`
+
+### プロファイル分離と送信者ルーティング
+
+`.amubuff/profiles.json`:
+
+```json
+{
+  "profiles": {
+    "work":  { "model": "deepseek/deepseek-v4.1-flash-1214-free", "autoApprove": false },
+    "guest": { "readOnly": true, "denyTools": ["web_fetch"] }
+  },
+  "routes": [
+    { "channel": "telegram", "sender": "12345", "profile": "guest" }
+  ]
+}
+```
+
+`amubuff --profile guest`、TUIでは `/profile guest` で切替。デーモン経由のメッセージは
+チャネル＋送信者IDで自動ルーティングされます。`tools` で許可リスト、`readOnly` で書き込み系を全て禁止できます。
+
+### リポジトリマップ / BM25検索 / 自己検証 / プランモード
+
+- `repo_map` ツール: ファイル一覧＋主要シンボルの地図。`code_search` ツール: BM25で関連コード検索
+- 編集後自己検証: write/edit のたびに構文チェック（JSは `node --check`、JSONはパース）を自動実行し結果を返します。
+  `AMUBUFF_VERIFY_CMD="npm test"` で任意コマンドも実行。無効化は `AMUBUFF_NO_VERIFY=1`
+- プランモード: `/plan on` で読み取り専用調査＋計画提示、`/plan approve` で承認して実行、`/plan off` で終了
+
+### ブラウザ制御 / 画像認識 / Web検索 / サンドボックス
+
+- ブラウザ: Chromeを `--remote-debugging-port=9222` で起動しておくと、`browser_navigate` /
+  `browser_eval` / `browser_text` ツールがCDP経由で操作します（接続先は `AMUBUFF_BROWSER_ENDPOINT`）。
+  WebSocketは自前実装。実ブラウザでの動作は未検証です
+- 画像: `view_image` ツールで画像を添付（vision対応モデルが必要）
+- Web: `web_search` / `web_fetch`。`BRAVE_API_KEY` / `TAVILY_API_KEY` があればそちら、無ければDuckDuckGo Lite
+- サンドボックス: bashツールの実行先を切り替えられます
+
+```bash
+AMUBUFF_SANDBOX=docker AMUBUFF_SANDBOX_IMAGE=node:20-slim amubuff   # podmanも可
+AMUBUFF_SANDBOX=ssh AMUBUFF_SANDBOX_SSH=user@host amubuff
+```
+
+### プラグインとスキルハブ、pi相互運用
+
+- プラグイン: `.amubuff/plugins/*.js` に `{name, tools:[{name,description,parameters,execute}], commands:{名前: テンプレート}}`
+  をexportすると、ツールとスラッシュコマンドが追加されます（プラグインツールは権限確認あり）
+- スキルハブ: 保存済みスキルは `/skills` / `amubuff skills` で一覧・有効化・無効化できます
+- pi相互運用: `/export [path]` または `amubuff pi export [path]` でセッションをJSONL書き出し、
+  `amubuff pi import <path>` で取り込み。pi実機の形式とは未照合です
+
 ## テスト
 
 ```bash
@@ -414,6 +530,8 @@ Node.js 標準の `node --test` を使用し、設定・料金・diff/glob・ツ
 - 極端に小さいコンテキスト設定で短い履歴を圧縮すると、要約メッセージの固定ヘッダー分などで概算トークン数が一時的に増えることがあります。
 - 料金・トークン数は概算であり、プロバイダの実際の請求を保証しません。
 - `bash` と MCP サーバーはローカルプロセスとして動作します。権限確認の内容を確認し、信頼できるコマンド・設定のみを使用してください。
+- チャネル連携（実Telegram/Discord/Slack/LINE）、CDPブラウザ制御（実Chrome）、pi実機形式、docker/podman/sshサンドボックスの実機実行は未検証です。コードとモック/フェイクでのテストまで用意してあります。
+- デーモンのHTTP APIは127.0.0.1バインド前提です。外部公開する場合は `AMUBUFF_GATEWAY_TOKEN` を必ず設定してください。
 
 ## ライセンス
 

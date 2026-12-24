@@ -163,13 +163,13 @@ function killTree(child, signal) {
   }
 }
 
-function runBash(command, { cwd, timeoutMs, signal, maxOutputChars }) {
+function runBash(command, { cwd, timeoutMs, signal, maxOutputChars, argv = null }) {
   return new Promise((resolve, reject) => {
     const { shell, argsFor } = shellForPlatform();
     const detached = process.platform !== 'win32';
     let child;
     try {
-      child = spawn(shell, argsFor(command), {
+      child = spawn(argv ? argv.file : shell, argv ? argv.args : argsFor(command), {
         cwd,
         env: process.env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -240,6 +240,43 @@ function runBash(command, { cwd, timeoutMs, signal, maxOutputChars }) {
       finish(resolve, truncateMiddle(out, maxOutputChars));
     });
   });
+}
+
+
+// After write/edit: syntax-check the file and optionally run a verify command.
+async function verifyAfterEdit(ctx, abs) {
+  if (!ctx.config || ctx.config.autoVerify === false) return '';
+  const notes = [];
+  const ext = path.extname(abs).toLowerCase();
+  try {
+    if (ext === '.json') {
+      JSON.parse(fs.readFileSync(abs, 'utf8'));
+      notes.push('verify: JSON OK');
+    } else if (['.js', '.mjs', '.cjs'].includes(ext)) {
+      const out = await runBash(`node --check ${JSON.stringify(abs)}`, {
+        cwd: ctx.cwd, timeoutMs: 30000, signal: ctx.signal, maxOutputChars: 4000,
+      });
+      notes.push(out.startsWith('exit code: 0') ? 'verify: node --check OK' : `verify: node --check FAILED\n${out}`);
+    }
+  } catch (err) {
+    notes.push(`verify: FAILED (${err.message})`);
+  }
+  if (ctx.config.verifyCmd) {
+    const out = await runBash(ctx.config.verifyCmd, {
+      cwd: ctx.cwd, timeoutMs: ctx.config.bashTimeoutMs, signal: ctx.signal,
+      maxOutputChars: ctx.config.toolOutputChars,
+    });
+    notes.push(`verify command (${ctx.config.verifyCmd}):\n${out}`);
+  }
+  return notes.length ? '\n' + notes.join('\n') : '';
+}
+
+function memoryStoreFor(ctx) {
+  const { MemoryStore, defaultMemoryDir } = require('./memory');
+  const dir = (ctx.config && ctx.config.memoryDir) || defaultMemoryDir(ctx.config && ctx.config.env, ctx.config && ctx.config.home);
+  const store = new MemoryStore({ dir });
+  store.ensure();
+  return store;
 }
 
 function buildBuiltinDescriptors() {
@@ -373,7 +410,7 @@ function buildBuiltinDescriptors() {
       }
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, content, 'utf8');
-      return `Wrote ${rel} (${countLines(content)} lines, ${formatBytes(Buffer.byteLength(content, 'utf8'))}).`;
+      return `Wrote ${rel} (${countLines(content)} lines, ${formatBytes(Buffer.byteLength(content, 'utf8'))}).` + (await verifyAfterEdit(ctx, abs));
     },
   };
 
@@ -412,7 +449,7 @@ function buildBuiltinDescriptors() {
     async execute(rawArgs, ctx) {
       const computed = computeEdit(ctx.cwd, rawArgs);
       fs.writeFileSync(computed.abs, computed.newContent, 'utf8');
-      return `Edited ${computed.rel} (+${computed.diff.additions} -${computed.diff.deletions} lines).`;
+      return `Edited ${computed.rel} (+${computed.diff.additions} -${computed.diff.deletions} lines).` + (await verifyAfterEdit(ctx, computed.abs));
     },
   };
 
@@ -447,11 +484,21 @@ function buildBuiltinDescriptors() {
       if (Number.isFinite(Number(args.timeout))) {
         timeoutMs = Math.min(timeoutMs, Math.max(1000, Math.floor(Number(args.timeout))));
       }
+      let argv = null;
+      try {
+        const { resolveSandbox, wrapCommand } = require('./sandbox');
+        const sandbox = resolveSandbox(ctx.config.env || process.env);
+        if (sandbox && sandbox.error) throw new Error(sandbox.error);
+        argv = sandbox ? wrapCommand(command, sandbox, ctx.cwd) : null;
+      } catch (err) {
+        if (!/Cannot find module/.test(err.message)) throw err;
+      }
       return runBash(command, {
         cwd: ctx.cwd,
         timeoutMs,
         signal: ctx.signal,
         maxOutputChars: ctx.config.toolOutputChars,
+        argv,
       });
     },
   };
@@ -686,17 +733,152 @@ function buildBuiltinDescriptors() {
     },
   };
 
+
+  // ---------------------------------------------------- extended tools
+  const simple = (name, category, description, properties, required, summarize, execute) => {
+    descriptors[name] = {
+      name, category, description,
+      parameters: { type: 'object', properties, required: required || [] },
+      summarize: summarize || (() => ''),
+      execute,
+    };
+  };
+
+  simple('repo_map', null,
+    'Show a map of the repository: file tree plus key symbols (functions/classes/exports) per source file. Use first to orient in an unfamiliar codebase.',
+    {}, [], () => 'repository map',
+    async (_args, ctx) => {
+      const { buildRepoMap } = require('./search');
+      return truncateMiddle(buildRepoMap(ctx.cwd), ctx.config.toolOutputChars);
+    });
+
+  simple('code_search', null,
+    'Search the codebase by relevance (BM25) instead of exact regex. Good for "where is X handled" questions.',
+    { query: { type: 'string' }, limit: { type: 'integer' } }, ['query'],
+    (a) => String((a && a.query) || ''),
+    async (args, ctx) => {
+      const { bm25Search } = require('./search');
+      const hits = bm25Search(ctx.cwd, requireString(args, 'query'), { limit: Number(args.limit) || 10 });
+      if (!hits.length) return 'No relevant code found.';
+      return truncateMiddle(hits.map((h) => `${h.file}:${h.line} (score ${h.score.toFixed(2)}) ${h.snippet}`).join('\n'), ctx.config.toolOutputChars);
+    });
+
+  simple('memory_search', null,
+    'Search persistent memory (MEMORY.md and daily notes) for facts saved in earlier sessions.',
+    { query: { type: 'string' } }, ['query'], (a) => String((a && a.query) || ''),
+    async (args, ctx) => {
+      const hits = memoryStoreFor(ctx).search(requireString(args, 'query'), { limit: 8 });
+      if (!hits.length) return 'No memory matches.';
+      return hits.map((h) => `[${h.source}] ${h.snippet}`).join('\n');
+    });
+
+  simple('memory_write', 'write',
+    'Save a durable fact to persistent memory. scope "long" appends to MEMORY.md, "daily" appends to today\'s note.',
+    { text: { type: 'string' }, scope: { type: 'string', enum: ['long', 'daily'] } }, ['text'],
+    (a) => String((a && a.text) || '').slice(0, 80),
+    async (args, ctx) => {
+      const store = memoryStoreFor(ctx);
+      const text = requireString(args, 'text');
+      if (args.scope === 'daily') { store.appendDaily(text); return 'Saved to daily note.'; }
+      store.appendLongTerm(text);
+      return 'Saved to MEMORY.md.';
+    });
+
+  simple('skill_list', null, 'List saved skills (reusable procedures) in persistent memory.',
+    {}, [], () => 'skills',
+    async (_args, ctx) => {
+      const skills = memoryStoreFor(ctx).listSkills();
+      if (!skills.length) return 'No skills saved yet.';
+      return skills.map((s) => `${s.enabled === false ? '(disabled) ' : ''}${s.name}: ${s.description || ''}`).join('\n');
+    });
+
+  simple('skill_save', 'write',
+    'Save a reusable procedure as a skill (SKILL.md). Name: letters, digits, - and _ only.',
+    { name: { type: 'string' }, content: { type: 'string' } }, ['name', 'content'],
+    (a) => String((a && a.name) || ''),
+    async (args, ctx) => {
+      memoryStoreFor(ctx).saveSkill(requireString(args, 'name'), requireString(args, 'content'));
+      return `Skill saved: ${args.name}`;
+    });
+
+  simple('skill_load', null, 'Load a saved skill by name and follow its procedure.',
+    { name: { type: 'string' } }, ['name'], (a) => String((a && a.name) || ''),
+    async (args, ctx) => {
+      const content = memoryStoreFor(ctx).loadSkill(requireString(args, 'name'));
+      return content === null ? `Skill not found: ${args.name}` : truncateMiddle(content, ctx.config.toolOutputChars);
+    });
+
+  simple('web_search', null,
+    'Search the web. Uses Brave/Tavily when an API key is configured, otherwise DuckDuckGo Lite.',
+    { query: { type: 'string' } }, ['query'], (a) => String((a && a.query) || ''),
+    async (args, ctx) => {
+      const { webSearch } = require('./web');
+      const res = await webSearch(requireString(args, 'query'), { env: ctx.config.env || process.env });
+      const hits = Array.isArray(res) ? res : res.results || [];
+      if (!hits.length) return `No web results.${res && res.error ? ' (' + res.error + ')' : ''}`;
+      return hits.map((h) => `${h.title}\n${h.url}\n${h.snippet || ''}`).join('\n\n');
+    });
+
+  simple('web_fetch', null, 'Fetch a web page and return its text content.',
+    { url: { type: 'string' } }, ['url'], (a) => String((a && a.url) || ''),
+    async (args, ctx) => {
+      const { webFetch } = require('./web');
+      const res = await webFetch(requireString(args, 'url'));
+      return truncateMiddle(`${res.title || ''}\n${res.url}\n\n${res.text}`, ctx.config.toolOutputChars);
+    });
+
+  const browserTool = (name, description, properties, required, fn) => {
+    simple(name, 'bash', description, properties, required,
+      (a) => String((a && (a.url || a.expression)) || '').slice(0, 80),
+      async (args, ctx) => {
+        const { CdpClient } = require('./browser');
+        const client = new CdpClient({ endpoint: ctx.config.browserEndpoint });
+        try {
+          await client.connect();
+          return truncateMiddle(String(await fn(client, args)), ctx.config.toolOutputChars);
+        } finally {
+          try { client.close(); } catch { /* ignore */ }
+        }
+      });
+  };
+  browserTool('browser_navigate', 'Navigate the attached Chrome (CDP, AMUBUFF_BROWSER_ENDPOINT) to a URL and return the page text.',
+    { url: { type: 'string' } }, ['url'],
+    async (client, args) => { await client.navigate(requireString(args, 'url')); return client.pageText(); });
+  browserTool('browser_eval', 'Evaluate JavaScript in the attached Chrome page (CDP) and return the result.',
+    { expression: { type: 'string' } }, ['expression'],
+    async (client, args) => JSON.stringify(await client.evaluate(requireString(args, 'expression'))));
+  browserTool('browser_text', 'Return the visible text of the current page in the attached Chrome (CDP).',
+    {}, [], async (client) => client.pageText());
+
+  simple('view_image', null,
+    'Attach an image file (png/jpeg/gif/webp) so a vision-capable model can see it. Optional prompt describes what to look at.',
+    { path: { type: 'string' }, prompt: { type: 'string' } }, ['path'],
+    (a) => String((a && a.path) || ''),
+    async (args, ctx) => {
+      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'));
+      const ext = path.extname(abs).toLowerCase();
+      const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }[ext];
+      if (!mime) throw new Error(`Unsupported image type: ${ext}`);
+      const buf = fs.readFileSync(abs);
+      if (buf.length > 8 * 1024 * 1024) throw new Error('Image too large (limit 8 MiB)');
+      const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      return {
+        __amubuff_images: [dataUrl],
+        text: `Image attached: ${toDisplayPath(ctx.cwd, abs)}${args.prompt ? ' — ' + args.prompt : ''}. (Requires a vision-capable model; otherwise the image is ignored.)`,
+      };
+    });
+
   return descriptors;
 }
 
 const BUILTIN_DESCRIPTORS = buildBuiltinDescriptors();
 const SUBAGENT_TOOLS = {
-  explore: ['read', 'grep', 'glob'],
-  review: ['read', 'grep', 'glob'],
-  general: ['read', 'write', 'edit', 'bash', 'grep', 'glob', 'todowrite', 'todoread'],
+  explore: ['read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search', 'web_search', 'web_fetch'],
+  review: ['read', 'grep', 'glob', 'repo_map', 'code_search'],
+  general: ['read', 'write', 'edit', 'bash', 'grep', 'glob', 'todowrite', 'todoread', 'repo_map', 'code_search', 'memory_search', 'web_search', 'web_fetch'],
 };
 
-function createRegistry({ mcp = null } = {}) {
+function createRegistry({ mcp = null, plugins = null } = {}) {
   const tools = new Map();
   for (const [name, desc] of Object.entries(BUILTIN_DESCRIPTORS)) {
     tools.set(name, desc);
@@ -704,6 +886,19 @@ function createRegistry({ mcp = null } = {}) {
   if (mcp) {
     for (const mt of mcp.getToolDescriptors()) {
       tools.set(mt.name, mt);
+    }
+  }
+  if (plugins && Array.isArray(plugins.tools)) {
+    for (const pt of plugins.tools) {
+      if (!pt || !pt.name || typeof pt.execute !== 'function') continue;
+      tools.set(pt.name, {
+        name: pt.name,
+        category: pt.category === undefined ? 'bash' : pt.category,
+        description: pt.description || `Plugin tool ${pt.name}`,
+        parameters: pt.parameters || { type: 'object', properties: {} },
+        summarize: pt.summarize || (() => pt.plugin ? `plugin:${pt.plugin}` : ''),
+        execute: pt.execute,
+      });
     }
   }
   return {

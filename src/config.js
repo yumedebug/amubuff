@@ -108,6 +108,30 @@ function inferBaseUrl(apiKey, explicitKeyName, env) {
   return TOKENROUTER_BASE_URL;
 }
 
+function isLocalBaseUrl(baseUrl) {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local');
+  } catch {
+    return false;
+  }
+}
+
+function loadChannelsConfig(cwd, env) {
+  const file = readJsonSafe(path.join(cwd, '.amubuff', 'channels.json'));
+  const cfg = file && typeof file === 'object' ? { ...file } : {};
+  // Environment variables fill in / override file values (secrets stay out of git).
+  if (env.TELEGRAM_BOT_TOKEN) cfg.telegram = { ...(cfg.telegram || {}), token: env.TELEGRAM_BOT_TOKEN };
+  if (env.DISCORD_WEBHOOK_URL) cfg.discord = { ...(cfg.discord || {}), webhookUrl: env.DISCORD_WEBHOOK_URL };
+  if (env.SLACK_WEBHOOK_URL) cfg.slack = { ...(cfg.slack || {}), webhookUrl: env.SLACK_WEBHOOK_URL };
+  if (env.LINE_CHANNEL_ACCESS_TOKEN || env.LINE_CHANNEL_SECRET) {
+    cfg.line = { ...(cfg.line || {}) };
+    if (env.LINE_CHANNEL_ACCESS_TOKEN) cfg.line.channelAccessToken = env.LINE_CHANNEL_ACCESS_TOKEN;
+    if (env.LINE_CHANNEL_SECRET) cfg.line.channelSecret = env.LINE_CHANNEL_SECRET;
+  }
+  return cfg;
+}
+
 function chooseApiKey(env) {
   if (env.AMUBUFF_API_KEY) return { key: env.AMUBUFF_API_KEY, name: 'AMUBUFF_API_KEY' };
   const base = String(env.AMUBUFF_BASE_URL || '').toLowerCase();
@@ -357,6 +381,15 @@ function loadConfig({ cwd = process.cwd(), env = process.env, args = {} } = {}) 
     skipMcp: Boolean(args.noMcp) || envBool(env, 'AMUBUFF_NO_MCP'),
     savedModel: settings.model || '',
     debug: envBool(env, 'AMUBUFF_DEBUG'),
+    // BYOK: local OpenAI-compatible servers (Ollama / llama.cpp) often need no key.
+    noKey: envBool(env, 'AMUBUFF_NO_KEY') || isLocalBaseUrl(baseUrl),
+    profileName: args.profile || env.AMUBUFF_PROFILE || '',
+    channels: loadChannelsConfig(cwd, env),
+    gatewayToken: env.AMUBUFF_GATEWAY_TOKEN || '',
+    daemonPort: envInt(env, 'AMUBUFF_DAEMON_PORT', 18790, 0, 65535),
+    browserEndpoint: env.AMUBUFF_BROWSER_ENDPOINT || 'http://127.0.0.1:9222',
+    verifyCmd: env.AMUBUFF_VERIFY_CMD || '',
+    autoVerify: !envBool(env, 'AMUBUFF_NO_VERIFY'),
     env,
   };
 }
@@ -382,4 +415,7 @@ module.exports = {
   envInt,
   envFloat,
   envBool,
+  isLocalBaseUrl,
+  loadChannelsConfig,
+  readJsonSafe,
 };
