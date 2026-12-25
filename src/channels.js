@@ -113,6 +113,27 @@ class Channels {
     return this.enabledChannels().includes(channel);
   }
 
+  // Whether inbound webhooks for this channel carry verifiable
+  // authentication: LINE signature secret, or a configured webhookSecret
+  // (sent as x-amubuff-webhook-secret, or Telegram's secret-token header).
+  hasWebhookAuth(channel) {
+    const c = this.config[channel] || {};
+    if (channel === 'line') return Boolean(c.channelSecret);
+    return Boolean(c.webhookSecret);
+  }
+
+  _webhookSecretOk(channel, headers) {
+    const c = this.config[channel] || {};
+    if (!c.webhookSecret) return true; // not configured: daemon gate decides
+    const provided = channel === 'telegram'
+      ? headerValue(headers, 'x-telegram-bot-api-secret-token')
+      : headerValue(headers, 'x-amubuff-webhook-secret');
+    if (!provided) return false;
+    const expected = Buffer.from(String(c.webhookSecret), 'utf8');
+    const actual = Buffer.from(String(provided), 'utf8');
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  }
+
   // --- sending -------------------------------------------------------------
 
   async _post(url, payload, headers = {}) {
@@ -213,6 +234,9 @@ class Channels {
   // number of messages passed to onMessage. Never throws for bad input.
   async handleWebhook(channel, { headers = {}, rawBody = '' } = {}) {
     try {
+      if (channel !== 'line' && !this._webhookSecretOk(channel, headers)) {
+        return { ok: false, handled: 0, error: 'invalid signature' };
+      }
       switch (channel) {
         case 'discord':
         case 'slack':

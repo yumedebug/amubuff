@@ -28,8 +28,9 @@ test('loadProfiles reads .amubuff/profiles.json and normalizes shape', withTmpDi
   assert.equal(data.profiles.main.model, 'model-a');
   assert.equal(data.routes.length, 3);
 
+  // Malformed shape fails closed instead of silently dropping restrictions.
   writeFile(dir, '.amubuff/profiles.json', JSON.stringify({ profiles: [], routes: 'nope' }));
-  assert.deepEqual(loadProfiles(dir), { profiles: {}, routes: [] });
+  assert.throws(() => loadProfiles(dir), /Invalid profiles file/);
 }));
 
 test('loadProfiles throws on invalid JSON instead of silently dropping profiles', withTmpDir((dir) => {

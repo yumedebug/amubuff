@@ -493,16 +493,19 @@ class Agent {
   }
 
   _effectiveAllowedTools(opts) {
-    if (opts && opts.allowedTools) return opts.allowedTools;
+    // Intersect every restriction: subagent allowlist, profile, plan mode.
+    // A restriction that fails to evaluate denies everything (fail-closed).
     let names = null;
+    if (opts && opts.allowedTools) names = Array.isArray(opts.allowedTools) ? opts.allowedTools.slice() : [];
     if (this.profile) {
       try {
         const { filterToolNames } = require('./profiles');
-        names = filterToolNames(this.registry.names(), this.profile);
-      } catch { names = null; }
+        const profileNames = filterToolNames(this.registry.names(), this.profile);
+        names = names ? names.filter((n) => profileNames.includes(n)) : profileNames;
+      } catch { return []; }
     }
-    if (this.planMode && !(opts && opts.subagent)) {
-      const readOnly = ['read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search', 'skill_list', 'skill_load', 'web_search', 'web_fetch', 'todoread', 'view_image'];
+    if (this.planMode) {
+      const readOnly = ['read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search', 'skill_list', 'skill_load', 'web_search', 'todoread', 'view_image'];
       names = names ? names.filter((n) => readOnly.includes(n)) : readOnly.filter((n) => this.registry.has(n));
     }
     return names;
@@ -808,17 +811,20 @@ class Agent {
         done('no');
       }
     });
-    if (decision === 'always') this.permissions[category] = true;
+    // Fail-closed: only an explicit yes/always grants permission. Any other
+    // value (undefined, false, 'deny', ...) is a denial.
+    const normalized = decision === 'yes' || decision === 'always' || decision === 'aborted' ? decision : 'no';
+    if (normalized === 'always') this.permissions[category] = true;
     this._emit({
       type: 'permission_result',
       category,
       tool: req.tool,
       toolCallId: req.toolCallId,
-      decision,
+      decision: normalized,
       auto: false,
       scope: opts.scope || null,
     });
-    return decision;
+    return normalized;
   }
 
   // --------------------------------------------------------------- tool loop
@@ -835,6 +841,7 @@ class Agent {
         this._emit({ type: 'todos', todos, scope: opts.scope || null });
       },
       emit: opts.emit,
+      askPermission: (req) => this._askPermission(req, opts),
       runSubagent: (params) => this._runSubagent(params, opts),
     };
   }
@@ -912,7 +919,7 @@ class Agent {
         { category: desc.category, tool: name, args, summary, preview, toolCallId: id },
         opts
       );
-      if (decision === 'no' || decision === 'aborted' || this._isAborted()) {
+      if ((decision !== 'yes' && decision !== 'always') || this._isAborted()) {
         const aborted = decision === 'aborted' || this._isAborted();
         const result = aborted
           ? 'Aborted by user. The action was not executed.'

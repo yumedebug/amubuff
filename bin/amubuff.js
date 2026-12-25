@@ -28,6 +28,7 @@ const HELP = `amubuff v${VERSION} — ゼロ依存のターミナル AI コー�
       --no-mcp           .amubuff/mcp.json の MCP サーバーを起動しない
       --plain            TUI ではなく行単位のプレーンモードで実行
       --profile <name>   プロファイルを指定（.amubuff/profiles.json）
+      --trust-workspace  .amubuff/plugins と .amubuff/mcp.json の実行を許可（既定は無効）
   -h, --help             このヘルプを表示
   -V, --version          バージョンを表示
 
@@ -47,7 +48,7 @@ const HELP = `amubuff v${VERSION} — ゼロ依存のターミナル AI コー�
 `;
 
 function parseArgs(argv) {
-  const opts = { mock: false, noMcp: false, continue: false, resume: null, model: '', plain: false, help: false, version: false, prompt: '', profile: '' };
+  const opts = { mock: false, noMcp: false, continue: false, resume: null, model: '', plain: false, help: false, version: false, prompt: '', profile: '', trustWorkspace: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -65,6 +66,11 @@ function parseArgs(argv) {
       if (i + 1 >= argv.length) throw new Error(`${a} にはモデルIDが必要です`);
       opts.model = argv[++i];
     } else if (a.startsWith('--model=')) opts.model = a.slice('--model='.length);
+    else if (a === '--trust-workspace') opts.trustWorkspace = true;
+    else if (a === '--profile') {
+      if (i + 1 >= argv.length) throw new Error('--profile にはプロファイル名が必要です');
+      opts.profile = argv[++i];
+    } else if (a.startsWith('--profile=')) opts.profile = a.slice('--profile='.length);
     else if (a === '-r' || a === '--resume') {
       const next = argv[i + 1];
       if (next && !next.startsWith('-')) {

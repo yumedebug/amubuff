@@ -3,7 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const { generateDiff } = require('./diff');
 const { compileGlob, matchGlob, walkFiles, isProbablyBinary, formatBytes } = require('./glob');
 
@@ -30,9 +30,59 @@ function expandHome(p) {
   return p;
 }
 
-function resolveToolPath(cwd, p) {
+const SECRET_BASENAME_RE = /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\..*)?|\.netrc|\.npmrc|\.pypirc)$/i;
+const SECRET_DIR_RE = /(^|[\\/])(\.ssh|\.aws|\.gnupg)([\\/]|$)/;
+
+function isSecretPath(abs) {
+  const base = path.basename(String(abs || ''));
+  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') return false;
+  return SECRET_BASENAME_RE.test(base) || SECRET_DIR_RE.test(String(abs || ''));
+}
+
+function isInsideDir(dir, abs) {
+  const rel = path.relative(dir, abs);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+// Resolve a tool path and enforce the workspace boundary. Symlinks are
+// followed for the existing portion so a link inside the workspace cannot
+// smuggle reads/writes outside it. Pass { allowOutside: true } only when
+// the user explicitly opted in (AMUBUFF_ALLOW_OUTSIDE_WORKSPACE=1).
+function resolveToolPath(cwd, p, options = {}) {
   if (typeof p !== 'string' || !p.trim()) throw new Error('path is required');
-  return path.resolve(cwd, expandHome(p.trim()));
+  const root = path.resolve(cwd);
+  const abs = path.resolve(root, expandHome(p.trim()));
+  if (options.allowOutside) return abs;
+  if (!isInsideDir(root, abs)) {
+    throw new Error(`Path is outside the workspace: ${p.trim()} (set AMUBUFF_ALLOW_OUTSIDE_WORKSPACE=1 to allow)`);
+  }
+  // Symlink check on the deepest existing ancestor.
+  let probe = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(probe);
+      let realRoot = root;
+      try { realRoot = fs.realpathSync(root); } catch { /* keep lexical */ }
+      if (!isInsideDir(realRoot, real)) {
+        throw new Error(`Path escapes the workspace through a symlink: ${p.trim()}`);
+      }
+      break;
+    } catch (err) {
+      if (err && /escapes the workspace/.test(err.message)) throw err;
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  return abs;
+}
+
+function pathOptions(ctx) {
+  return { allowOutside: Boolean(ctx && ctx.config && ctx.config.allowOutsideWorkspace) };
+}
+
+function assertNotSecret(abs, rel) {
+  if (isSecretPath(abs)) throw new Error(`Refusing to read a secret-looking file: ${rel}`);
 }
 
 function toDisplayPath(cwd, abs) {
@@ -99,9 +149,9 @@ function normalizeEditArgs(raw) {
   return args;
 }
 
-function computeEdit(cwd, rawArgs) {
+function computeEdit(cwd, rawArgs, options) {
   const args = normalizeEditArgs(rawArgs);
-  const abs = resolveToolPath(cwd, requireString(args, 'path'));
+  const abs = resolveToolPath(cwd, requireString(args, 'path'), options);
   const oldString = requireString(args, 'old_string');
   const newString = requireString(args, 'new_string', { allowEmpty: true });
   const replaceAll = args.replace_all === true || args.replace_all === 'true';
@@ -253,15 +303,33 @@ async function verifyAfterEdit(ctx, abs) {
       JSON.parse(fs.readFileSync(abs, 'utf8'));
       notes.push('verify: JSON OK');
     } else if (['.js', '.mjs', '.cjs'].includes(ext)) {
-      const out = await runBash(`node --check ${JSON.stringify(abs)}`, {
-        cwd: ctx.cwd, timeoutMs: 30000, signal: ctx.signal, maxOutputChars: 4000,
+      // execFile with an argv array: the file name never reaches a shell,
+      // so a crafted name cannot inject commands.
+      const out = await new Promise((resolve) => {
+        execFile(process.execPath, ['--check', abs], { cwd: ctx.cwd, timeout: 30000, signal: ctx.signal }, (err, stdout, stderr) => {
+          resolve(err ? `exit code: ${err.code ?? 1}\n${stderr || stdout || err.message}` : 'exit code: 0');
+        });
       });
-      notes.push(out.startsWith('exit code: 0') ? 'verify: node --check OK' : `verify: node --check FAILED\n${out}`);
+      notes.push(out.startsWith('exit code: 0') ? 'verify: node --check OK' : `verify: node --check FAILED\n${truncateMiddle(out, 4000)}`);
     }
   } catch (err) {
     notes.push(`verify: FAILED (${err.message})`);
   }
   if (ctx.config.verifyCmd) {
+    // A verify command is a shell command: it needs the same bash-category
+    // approval as the bash tool, not just the write approval.
+    let allowed = false;
+    if (typeof ctx.askPermission === 'function') {
+      const decision = await ctx.askPermission({
+        category: 'bash', tool: 'verify', args: { command: ctx.config.verifyCmd },
+        summary: ctx.config.verifyCmd, preview: null, toolCallId: null,
+      });
+      allowed = decision === 'yes' || decision === 'always';
+    }
+    if (!allowed) {
+      notes.push('verify command skipped: bash permission not granted');
+      return notes.length ? '\n' + notes.join('\n') : '';
+    }
     const out = await runBash(ctx.config.verifyCmd, {
       cwd: ctx.cwd, timeoutMs: ctx.config.bashTimeoutMs, signal: ctx.signal,
       maxOutputChars: ctx.config.toolOutputChars,
@@ -310,8 +378,9 @@ function buildBuiltinDescriptors() {
     },
     async execute(rawArgs, ctx) {
       const args = this.normalizeArgs(rawArgs);
-      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'));
+      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
       const rel = toDisplayPath(ctx.cwd, abs);
+      assertNotSecret(abs, rel);
       let stat;
       try {
         stat = fs.statSync(abs);
@@ -372,7 +441,7 @@ function buildBuiltinDescriptors() {
     },
     async prepare(rawArgs, ctx) {
       const args = this.normalizeArgs(rawArgs);
-      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'));
+      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
       const content = requireString(args, 'content', { allowEmpty: true });
       const rel = toDisplayPath(ctx.cwd, abs);
       let old = null;
@@ -399,7 +468,7 @@ function buildBuiltinDescriptors() {
     },
     async execute(rawArgs, ctx) {
       const args = this.normalizeArgs(rawArgs);
-      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'));
+      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
       const content = requireString(args, 'content', { allowEmpty: true });
       const rel = toDisplayPath(ctx.cwd, abs);
       try {
@@ -435,7 +504,7 @@ function buildBuiltinDescriptors() {
       return `${a.path ?? '?'}${a.replace_all ? ' (replace all)' : ''}`;
     },
     async prepare(rawArgs, ctx) {
-      const computed = computeEdit(ctx.cwd, rawArgs);
+      const computed = computeEdit(ctx.cwd, rawArgs, pathOptions(ctx));
       return {
         kind: 'edit',
         title: `edit ${computed.rel}`,
@@ -447,7 +516,7 @@ function buildBuiltinDescriptors() {
       };
     },
     async execute(rawArgs, ctx) {
-      const computed = computeEdit(ctx.cwd, rawArgs);
+      const computed = computeEdit(ctx.cwd, rawArgs, pathOptions(ctx));
       fs.writeFileSync(computed.abs, computed.newContent, 'utf8');
       return `Edited ${computed.rel} (+${computed.diff.additions} -${computed.diff.deletions} lines).` + (await verifyAfterEdit(ctx, computed.abs));
     },
@@ -537,7 +606,7 @@ function buildBuiltinDescriptors() {
       }
       const include = optionalString(args, 'include');
       const includeCompiled = include ? compileGlob(include) : null;
-      const targetAbs = args.path ? resolveToolPath(ctx.cwd, args.path) : ctx.cwd;
+      const targetAbs = args.path ? resolveToolPath(ctx.cwd, args.path, pathOptions(ctx)) : ctx.cwd;
       let stat;
       try {
         stat = fs.statSync(targetAbs);
@@ -547,12 +616,14 @@ function buildBuiltinDescriptors() {
 
       let candidates;
       if (stat.isFile()) {
+        assertNotSecret(targetAbs, toDisplayPath(ctx.cwd, targetAbs));
         candidates = [{ rel: path.basename(targetAbs), abs: targetAbs }];
         if (includeCompiled && !matchGlob(candidates[0].rel, includeCompiled)) candidates = [];
       } else if (stat.isDirectory()) {
         const walked = walkFiles(targetAbs, { maxFiles: 100000 });
         candidates = [];
         for (const rel of walked.files) {
+          if (isSecretPath(rel)) continue;
           if (includeCompiled && !matchGlob(rel, includeCompiled)) continue;
           candidates.push({ rel, abs: path.join(targetAbs, rel) });
         }
@@ -619,7 +690,7 @@ function buildBuiltinDescriptors() {
       const args = rawArgs || {};
       const pattern = requireString(args, 'pattern');
       const compiled = compileGlob(pattern);
-      const rootAbs = args.path ? resolveToolPath(ctx.cwd, args.path) : ctx.cwd;
+      const rootAbs = args.path ? resolveToolPath(ctx.cwd, args.path, pathOptions(ctx)) : ctx.cwd;
       let stat;
       try {
         stat = fs.statSync(rootAbs);
@@ -633,6 +704,7 @@ function buildBuiltinDescriptors() {
       const walked = walkFiles(rootAbs, { maxFiles: MAX_GLOB_SCAN });
       const found = [];
       for (const rel of walked.files) {
+        if (isSecretPath(rel)) continue;
         if (!matchGlob(rel, compiled)) continue;
         let mtime = 0;
         try {
@@ -819,7 +891,7 @@ function buildBuiltinDescriptors() {
       return hits.map((h) => `${h.title}\n${h.url}\n${h.snippet || ''}`).join('\n\n');
     });
 
-  simple('web_fetch', null, 'Fetch a web page and return its text content.',
+  simple('web_fetch', 'bash', 'Fetch a web page and return its text content.',
     { url: { type: 'string' } }, ['url'], (a) => String((a && a.url) || ''),
     async (args, ctx) => {
       const { webFetch } = require('./web');
@@ -855,7 +927,8 @@ function buildBuiltinDescriptors() {
     { path: { type: 'string' }, prompt: { type: 'string' } }, ['path'],
     (a) => String((a && a.path) || ''),
     async (args, ctx) => {
-      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'));
+      const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
+      assertNotSecret(abs, toDisplayPath(ctx.cwd, abs));
       const ext = path.extname(abs).toLowerCase();
       const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }[ext];
       if (!mime) throw new Error(`Unsupported image type: ${ext}`);
@@ -893,7 +966,7 @@ function createRegistry({ mcp = null, plugins = null } = {}) {
       if (!pt || !pt.name || typeof pt.execute !== 'function') continue;
       tools.set(pt.name, {
         name: pt.name,
-        category: pt.category === undefined ? 'bash' : pt.category,
+        category: ['write', 'bash', 'mcp'].includes(pt.category) ? pt.category : 'bash',
         description: pt.description || `Plugin tool ${pt.name}`,
         parameters: pt.parameters || { type: 'object', properties: {} },
         summarize: pt.summarize || (() => pt.plugin ? `plugin:${pt.plugin}` : ''),
@@ -950,6 +1023,7 @@ module.exports = {
   createRegistry,
   truncateMiddle,
   resolveToolPath,
+  isSecretPath,
   toDisplayPath,
   formatTodos,
   normalizeTodos,

@@ -15,6 +15,9 @@
 //   3. どちらも無ければ DuckDuckGo Lite の HTML をパース（キー不要）
 // API キーはヘッダでのみ送り、URL や戻り値・エラー文には含めない。
 
+const dns = require('dns');
+const net = require('net');
+
 const USER_AGENT = 'amubuff/0.1 (+https://github.com/yumedebug/amubuff)';
 const DEFAULT_TIMEOUT_MS = 15000;
 
@@ -258,6 +261,50 @@ async function webSearch(query, { env = process.env, fetchImpl = fetch, limit = 
 // URL を取得してテキスト化する。成功時は { url, title, text }、
 // 失敗時は { url, title: '', text: '', error }（例外は投げない）。
 // http / https 以外のスキームは取得前に拒否する。
+function isPrivateIp(ip) {
+  const v = net.isIP(ip);
+  if (v === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254) // link-local incl. cloud metadata
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127) // CGNAT
+      || a >= 224;
+  }
+  if (v === 6) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (/^fe[89ab]/.test(lower)) return true; // link-local
+    if (/^f[cd]/.test(lower)) return true; // unique local
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+    if (mapped) return isPrivateIp(mapped[1]);
+    return false;
+  }
+  return false;
+}
+
+// SSRF guard: reject credentials in URL, localhost/private/metadata hosts,
+// and hostnames resolving to private addresses. DNS is checked only for
+// the real fetch implementation (tests inject a fake).
+async function assertPublicUrl(parsed, { checkDns }) {
+  if (parsed.username || parsed.password) throw new Error('URLs with credentials are not allowed');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error(`refusing to fetch local host: ${host}`);
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error(`refusing to fetch private address: ${host}`);
+    return;
+  }
+  if (checkDns) {
+    const records = await dns.promises.lookup(host, { all: true });
+    for (const rec of records) {
+      if (isPrivateIp(rec.address)) throw new Error(`refusing to fetch ${host}: resolves to private address ${rec.address}`);
+    }
+  }
+}
+
 async function webFetch(url, { fetchImpl = fetch, maxChars = 8000, timeoutMs } = {}) {
   const input = String(url ?? '').trim();
   let parsed;
@@ -273,17 +320,34 @@ async function webFetch(url, { fetchImpl = fetch, maxChars = 8000, timeoutMs } =
     return { url: input, title: '', text: '', error: 'fetch is not available' };
   }
   const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : 8000;
+  const checkDns = fetchImpl === fetch;
   try {
-    const res = await fetchWithTimeout(
-      fetchImpl,
-      parsed.toString(),
-      {
-        method: 'GET',
-        redirect: 'follow',
-        headers: { Accept: 'text/html, text/plain, application/json;q=0.9, */*;q=0.5', 'User-Agent': USER_AGENT },
-      },
-      timeoutMs
-    );
+    // Follow redirects manually so every hop passes the SSRF guard.
+    let current = parsed;
+    let res = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      await assertPublicUrl(current, { checkDns });
+      res = await fetchWithTimeout(
+        fetchImpl,
+        current.toString(),
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { Accept: 'text/html, text/plain, application/json;q=0.9, */*;q=0.5', 'User-Agent': USER_AGENT },
+        },
+        timeoutMs
+      );
+      const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+      if (res.status >= 300 && res.status < 400 && location) {
+        if (hop === 5) return { url: input, title: '', text: '', error: 'too many redirects' };
+        current = new URL(location, current);
+        if (current.protocol !== 'http:' && current.protocol !== 'https:') {
+          return { url: input, title: '', text: '', error: `unsupported redirect scheme: ${current.protocol}` };
+        }
+        continue;
+      }
+      break;
+    }
     if (!isOkResponse(res)) {
       return { url: input, title: '', text: '', error: `HTTP ${res.status} when fetching ${input}` };
     }
@@ -306,6 +370,7 @@ async function webFetch(url, { fetchImpl = fetch, maxChars = 8000, timeoutMs } =
 module.exports = {
   webSearch,
   webFetch,
+  isPrivateIp,
   stripHtml,
   decodeEntities,
   extractTitle,

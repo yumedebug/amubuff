@@ -219,8 +219,13 @@ test('gatewayToken protects POST routes', withTmpDir(async (dir) => {
     const ok = await post({ authorization: 'Bearer s3cret-token' });
     assert.equal(ok.status, 200);
     assert.equal((await ok.json()).result, 'echo: hi');
-    // GET stays open.
-    assert.equal((await fetch(`${base}/status`)).status, 200);
+    // GET API routes require the token too; the UI shell stays open.
+    assert.equal((await fetch(`${base}/status`)).status, 401);
+    assert.equal((await fetch(`${base}/api/tasks`)).status, 401);
+    assert.equal((await fetch(`${base}/api/logs`)).status, 401);
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    const authed = await fetch(`${base}/status`, { headers: { authorization: 'Bearer ' + 's3cret' + '-token' } });
+    assert.equal(authed.status, 200);
   });
 }));
 
@@ -398,9 +403,9 @@ test('heartbeatOnce: missing, empty, HEARTBEAT_OK and alert', withTmpDir(async (
 test('controlUiHtml is self-contained and talks to the API', () => {
   const html = controlUiHtml();
   assert.match(html, /<!DOCTYPE html>/);
-  assert.match(html, /fetch\('\/status'\)/);
+  assert.match(html, /fetch\('\/status',/);
   assert.match(html, /fetch\('\/api\/chat'/);
-  assert.match(html, /fetch\('\/api\/logs'\)/);
+  assert.match(html, /fetch\('\/api\/logs',/);
   assert.doesNotMatch(html, /https?:\/\//);
   assert.doesNotMatch(html, /<script[^>]+src=/);
   assert.doesNotMatch(html, /<link/);

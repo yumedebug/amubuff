@@ -2,6 +2,7 @@
 
 const { formatTokens, formatCost, LOGO_LINES, LOGO_SMALL, COMMAND_DEFS } = require('./app');
 const { contentText } = require('./tokens');
+const { sanitizeTerminalText } = require('./sanitize');
 
 // ---------------------------------------------------------------------------
 // ANSI / width helpers (zero dependencies, CJK-aware)
@@ -56,7 +57,7 @@ function displayWidth(s) {
 }
 
 function truncatePlain(text, width, ellipsis = '…') {
-  const s = String(text ?? '');
+  const s = sanitizeTerminalText(text);
   if (width <= 0) return '';
   if (displayWidth(s) <= width) return s;
   const ew = displayWidth(ellipsis);
@@ -72,7 +73,7 @@ function truncatePlain(text, width, ellipsis = '…') {
 }
 
 function truncateLeftPlain(text, width, ellipsis = '…') {
-  const s = String(text ?? '');
+  const s = sanitizeTerminalText(text);
   if (width <= 0) return '';
   if (displayWidth(s) <= width) return s;
   const ew = displayWidth(ellipsis);
@@ -96,7 +97,7 @@ function padToWidth(text, width) {
 
 function wrapPlain(text, width) {
   const max = Math.max(1, Math.floor(width));
-  const normalized = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
+  const normalized = sanitizeTerminalText(text).replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
   const out = [];
   for (const para of normalized.split('\n')) {
     if (para === '') {
@@ -154,11 +155,8 @@ function layoutInput(input, cursor, width) {
 }
 
 function sanitizeInsert(text) {
-  return String(text ?? '')
-    .replace(/\r\n?/g, '\n')
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\t/g, '  ')
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+  return sanitizeTerminalText(String(text ?? '').replace(/\r\n?/g, '\n'))
+    .replace(/\t/g, '  ');
 }
 
 // ---------------------------------------------------------------------------

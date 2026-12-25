@@ -384,6 +384,11 @@ function loadConfig({ cwd = process.cwd(), env = process.env, args = {} } = {}) 
     // BYOK: local OpenAI-compatible servers (Ollama / llama.cpp) often need no key.
     noKey: envBool(env, 'AMUBUFF_NO_KEY') || isLocalBaseUrl(baseUrl),
     profileName: args.profile || env.AMUBUFF_PROFILE || '',
+    // Workspace trust gates code execution from repo-local config
+    // (.amubuff/plugins/*.js and .amubuff/mcp.json). Off by default so
+    // opening an untrusted repo cannot run its code.
+    trustWorkspace: Boolean(args.trustWorkspace) || envBool(env, 'AMUBUFF_TRUST_WORKSPACE'),
+    allowOutsideWorkspace: envBool(env, 'AMUBUFF_ALLOW_OUTSIDE_WORKSPACE'),
     channels: loadChannelsConfig(cwd, env),
     gatewayToken: env.AMUBUFF_GATEWAY_TOKEN || '',
     daemonPort: envInt(env, 'AMUBUFF_DAEMON_PORT', 18790, 0, 65535),

@@ -1,6 +1,7 @@
 'use strict';
 
 const readline = require('readline');
+const { sanitizeTerminalText } = require('./sanitize');
 
 class LineReader {
   constructor(stdin, stdout) {
@@ -43,7 +44,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function runPlain(app, options = {}) {
   const stdin = options.stdin || process.stdin;
   const stdout = options.stdout || process.stdout;
-  const write = (s) => stdout.write(s);
+  const write = (s) => stdout.write(sanitizeTerminalText(s));
   const reader = new LineReader(stdin, stdout);
   let exiting = false;
   let printedAny = false;

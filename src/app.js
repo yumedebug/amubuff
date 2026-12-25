@@ -117,20 +117,45 @@ class App {
     this._updateRunner = typeof options.updateRunner === 'function' ? options.updateRunner : runUpdate;
     this._debugLines = [];
 
-    // Local plugins (.amubuff/plugins/*.js) and profile (.amubuff/profiles.json)
+    // Local plugins (.amubuff/plugins/*.js) are arbitrary code from the
+    // workspace: only load them when the user trusted this workspace.
     this.plugins = { plugins: [], tools: [], commands: {}, errors: [] };
-    try {
-      const { loadPlugins } = require('./plugins');
-      this.plugins = loadPlugins(this.config.cwd);
-    } catch { /* plugins module optional */ }
+    this._trustNote = '';
+    if (this.config.trustWorkspace) {
+      try {
+        const { loadPlugins } = require('./plugins');
+        this.plugins = loadPlugins(this.config.cwd);
+      } catch { /* plugins module optional */ }
+    } else {
+      const fs = require('fs');
+      const path = require('path');
+      const hasPlugins = (() => { try { return fs.readdirSync(path.join(this.config.cwd, '.amubuff', 'plugins')).some((n) => n.endsWith('.js')); } catch { return false; } })();
+      const hasMcp = fs.existsSync(path.join(this.config.cwd, '.amubuff', 'mcp.json'));
+      if (hasPlugins || hasMcp) {
+        this._trustNote = '.amubuff/plugins / mcp.json は未信頼ワークスペースのため読み込んでいません（許可するには --trust-workspace）';
+      }
+    }
     this.pluginCommands = this.plugins.commands || {};
     let profile = null;
+    this._profileError = '';
     try {
       const { loadProfiles, resolveProfile } = require('./profiles');
       const data = loadProfiles(this.config.cwd);
-      if (this.config.profileName) profile = resolveProfile(data, { name: this.config.profileName });
+      if (this.config.profileName) {
+        profile = resolveProfile(data, { name: this.config.profileName });
+        if (!profile) {
+          // Fail-closed: an explicitly requested profile that does not
+          // exist must not fall back to unrestricted access.
+          this._profileError = `プロファイル "${this.config.profileName}" が見つかりません。全ツールを無効化しています`;
+          profile = { name: this.config.profileName, tools: ['__no_tools__'] };
+        }
+      }
       this._profilesData = data;
-    } catch { this._profilesData = { profiles: {}, routes: [] }; }
+    } catch (err) {
+      this._profilesData = { profiles: {}, routes: [] };
+      this._profileError = `プロファイル読み込みエラー: ${err.message}。全ツールを無効化しています`;
+      profile = { name: this.config.profileName || '(invalid)', tools: ['__no_tools__'] };
+    }
     if (profile && profile.model && !this.config.explicitModel) {
       this.config.model = profile.model;
       this.session.model = profile.model;
@@ -342,6 +367,8 @@ class App {
     for (const e of this.plugins.errors || []) {
       this.addError(`プラグイン読み込みエラー (${e.file}): ${e.message}`);
     }
+    if (this._trustNote) this.addInfo(this._trustNote, 'trust');
+    if (this._profileError) this.addError(this._profileError);
     if (this.agent.profile) {
       this.addEntry({
         type: 'info',
@@ -380,7 +407,7 @@ class App {
 
   async _runBackground() {
     const tasks = [];
-    if (this.mcp) {
+    if (this.mcp && this.config.trustWorkspace) {
       tasks.push(
         (async () => {
           try {

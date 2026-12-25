@@ -31,14 +31,35 @@ function loadProfiles(cwd) {
   } catch (err) {
     throw new Error(`Invalid profiles file ${file}: ${err.message}`);
   }
-  const data = parsed && typeof parsed === 'object' ? parsed : {};
-  const profiles =
-    data.profiles && typeof data.profiles === 'object' && !Array.isArray(data.profiles)
-      ? data.profiles
-      : {};
-  const routes = Array.isArray(data.routes)
-    ? data.routes.filter((route) => route && typeof route === 'object')
-    : [];
+  // Fail-closed: a malformed profiles file must not silently drop
+  // restrictions, so shape errors throw instead of normalizing to empty.
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid profiles file ${file}: top level must be an object`);
+  }
+  const data = parsed;
+  if (data.profiles !== undefined && (typeof data.profiles !== 'object' || data.profiles === null || Array.isArray(data.profiles))) {
+    throw new Error(`Invalid profiles file ${file}: "profiles" must be an object`);
+  }
+  if (data.routes !== undefined && !Array.isArray(data.routes)) {
+    throw new Error(`Invalid profiles file ${file}: "routes" must be an array`);
+  }
+  const profiles = data.profiles || {};
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+      throw new Error(`Invalid profiles file ${file}: profile "${name}" must be an object`);
+    }
+    for (const key of ['tools', 'denyTools']) {
+      if (profile[key] !== undefined && (!Array.isArray(profile[key]) || profile[key].some((v) => typeof v !== 'string'))) {
+        throw new Error(`Invalid profiles file ${file}: profile "${name}".${key} must be an array of strings`);
+      }
+    }
+    for (const key of ['readOnly', 'autoApprove']) {
+      if (profile[key] !== undefined && typeof profile[key] !== 'boolean') {
+        throw new Error(`Invalid profiles file ${file}: profile "${name}".${key} must be a boolean`);
+      }
+    }
+  }
+  const routes = (data.routes || []).filter((route) => route && typeof route === 'object');
   return { profiles, routes };
 }
 
@@ -68,20 +89,29 @@ function resolveProfile(data, options = {}) {
   return null;
 }
 
-const READ_ONLY_DENIED = new Set(['write', 'edit', 'bash', 'task']);
+// readOnly is an allowlist of known read-only tools. Anything else
+// (write/edit/bash/task, memory_write, skill_save, browser_*, web_fetch,
+// mcp__*, plugin tools) is denied, so new tools default to denied.
+const READ_ONLY_ALLOWED = new Set([
+  'read', 'grep', 'glob', 'repo_map', 'code_search', 'memory_search',
+  'skill_list', 'skill_load', 'web_search', 'todoread', 'view_image',
+]);
 
 /**
  * Apply a profile to a list of tool names.
  * - profile.tools (non-empty) is an allowlist; an empty/absent list means
  *   "no allowlist restriction".
  * - profile.denyTools is always removed.
- * - profile.readOnly removes write/edit/bash/task and every mcp__* tool.
+ * - profile.readOnly keeps only known read-only tools (allowlist).
  * Without a profile the names are returned unchanged (as a copy).
  */
 function filterToolNames(names, profile) {
   const list = Array.isArray(names) ? names.slice() : [];
   if (!profile) return list;
 
+  if (typeof profile !== 'object' || Array.isArray(profile)) return [];
+  if (profile.tools !== undefined && !Array.isArray(profile.tools)) return [];
+  if (profile.denyTools !== undefined && !Array.isArray(profile.denyTools)) return [];
   let result = list;
   if (Array.isArray(profile.tools) && profile.tools.length) {
     const allowed = new Set(profile.tools);
@@ -92,7 +122,7 @@ function filterToolNames(names, profile) {
     result = result.filter((name) => !denied.has(name));
   }
   if (profile.readOnly) {
-    result = result.filter((name) => !READ_ONLY_DENIED.has(name) && !String(name).startsWith('mcp__'));
+    result = result.filter((name) => READ_ONLY_ALLOWED.has(name));
   }
   return result;
 }
@@ -101,4 +131,5 @@ module.exports = {
   loadProfiles,
   resolveProfile,
   filterToolNames,
+  READ_ONLY_ALLOWED,
 };

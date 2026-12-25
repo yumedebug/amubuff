@@ -8,28 +8,31 @@ const { SessionStore } = require('./session');
 
 function createTaskRunner({ config, log = () => {} } = {}) {
   const store = new SessionStore(config.cwd);
+  // Repo-local plugins are arbitrary code: trusted workspaces only.
   let plugins = null;
-  try {
-    plugins = require('./plugins').loadPlugins(config.cwd);
-  } catch {
-    plugins = null;
+  if (config.trustWorkspace) {
+    try {
+      plugins = require('./plugins').loadPlugins(config.cwd);
+    } catch {
+      plugins = null;
+    }
   }
   let profilesData = { profiles: {}, routes: [] };
+  let profilesError = null;
   try {
     profilesData = require('./profiles').loadProfiles(config.cwd);
-  } catch {
-    /* optional */
+  } catch (err) {
+    profilesError = err; // fail-closed in runTask
   }
 
   return async function runTask(text, meta = {}) {
-    let profile = null;
-    try {
-      const { resolveProfile } = require('./profiles');
-      profile =
-        resolveProfile(profilesData, { channel: meta.channel, sender: meta.sender, name: meta.profile }) ||
-        (config.profileName ? resolveProfile(profilesData, { name: config.profileName }) : null);
-    } catch {
-      profile = null;
+    if (profilesError) throw new Error(`プロファイル読み込みエラー: ${profilesError.message}`);
+    const { resolveProfile } = require('./profiles');
+    let profile = resolveProfile(profilesData, { channel: meta.channel, sender: meta.sender, name: meta.profile });
+    if (!profile && meta.profile) throw new Error(`プロファイル "${meta.profile}" が見つかりません`);
+    if (!profile && config.profileName) {
+      profile = resolveProfile(profilesData, { name: config.profileName });
+      if (!profile) throw new Error(`プロファイル "${config.profileName}" が見つかりません`);
     }
     const taskConfig = { ...config };
     if (profile && profile.model) taskConfig.model = profile.model;

@@ -190,6 +190,8 @@ Malibu では `/v1/status` から空きのあるモデルを確認し、自動�
 | `AMUBUFF_MOCK` | なし | `1` / `true` でモックモード |
 | `AMUBUFF_MOCK_DELAY_MS` | `9` | モック応答の演出ウェイト（0〜200）。テスト用途では `0` |
 | `AMUBUFF_NO_MCP` | なし | `1` / `true` で MCP サーバーを起動しない（`--no-mcp` と同じ） |
+| `AMUBUFF_TRUST_WORKSPACE` | なし | `1` / `true` で `.amubuff/plugins/*.js` と `.amubuff/mcp.json` の実行を許可（`--trust-workspace` と同じ）。既定は無効で、未信頼リポジトリを開いてもコードは実行されません |
+| `AMUBUFF_ALLOW_OUTSIDE_WORKSPACE` | なし | `1` / `true` でワークスペース外のファイル読み書きを許可。既定は境界外・シンボリックリンク経由・`.env` 等の秘密ファイルを拒否 |
 | `AMUBUFF_DEBUG` | なし | デバッグログを有効化 |
 | `NO_COLOR` | なし | 色なしで描画 |
 
@@ -361,6 +363,7 @@ argument-hint: <number>
 - サーバーの起動失敗や設定エラーは TUI/プレーンのログに表示され、他の機能は継続します。
 - 設定を共有する場合は、`env` に秘密情報を直接書かず、必要に応じて `.amubuff/mcp.json` 自体をコミット対象外にしてください。
 - `--no-mcp` または `AMUBUFF_NO_MCP=1` で MCP を無効化できます。
+- MCP サーバーとプラグインは、信頼したワークスペース（`--trust-workspace` / `AMUBUFF_TRUST_WORKSPACE=1`）でのみ起動・読み込みされます。MCP サーバーへは環境変数の最小限のみ渡し、API キー等は継承しません。
 
 ## サブエージェント
 

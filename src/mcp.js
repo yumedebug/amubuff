@@ -9,6 +9,19 @@ const { VERSION } = require('./config');
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const MAX_TOOL_NAME = 64;
 
+const ENV_ALLOWLIST = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'TERM', 'TMPDIR',
+  'TZ', 'SystemRoot', 'windir', 'ComSpec', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
+];
+function minimalEnv(env) {
+  const out = {};
+  for (const key of ENV_ALLOWLIST) if (env && env[key] !== undefined) out[key] = env[key];
+  for (const [key, value] of Object.entries(env || {})) {
+    if (/^LC_/.test(key)) out[key] = value;
+  }
+  return out;
+}
+
 function sanitizeSegment(value) {
   const s = String(value || '').replace(/[^A-Za-z0-9_-]/g, '_');
   return s || 'x';
@@ -223,7 +236,9 @@ class McpServerClient {
     try {
       child = spawn(this.server.command, this.server.args, {
         cwd,
-        env: { ...process.env, ...this.server.env },
+        // Do not inherit the full environment (API keys etc.) into MCP
+        // servers; pass a minimal allowlist plus explicitly configured env.
+        env: { ...minimalEnv(process.env), ...this.server.env },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -465,6 +480,7 @@ module.exports = {
   McpManager,
   McpServerClient,
   parseMcpConfig,
+  minimalEnv,
   qualifyToolName,
   sanitizeSegment,
 };

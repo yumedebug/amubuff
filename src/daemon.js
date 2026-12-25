@@ -9,10 +9,13 @@
 // this module never calls an LLM itself, which keeps it unit-testable with a
 // fake runTask and a random port (port: 0).
 //
-// Auth: when config.gatewayToken is set, every POST requires
-// `Authorization: Bearer <token>`. Without a token there is no auth, which is
-// only safe because the server binds to 127.0.0.1 by default — do not expose
-// it on a public interface without setting gatewayToken.
+// Auth: when config.gatewayToken is set, every route (GET included)
+// requires `Authorization: Bearer <token>`, except channel webhooks that
+// carry their own authentication (LINE signature, webhook secret).
+// Without a token, only requests with a localhost Host header and a
+// localhost/absent Origin are accepted, which blocks DNS-rebinding and
+// cross-site requests from a browser. Do not expose it on a public
+// interface without setting gatewayToken.
 //
 // NOTE: startDaemonProcess spawns `<binPath> daemon run`; the CLI subcommand
 // itself is wired up outside this module. Real channel services are
@@ -356,10 +359,12 @@ function controlUiHtml() {
   }
 
   function refresh() {
-    fetch('/status').then(function (r) { return r.json(); }).then(function (data) {
+    var headers = {};
+    if (tokenEl.value) headers['authorization'] = 'Bearer ' + tokenEl.value;
+    fetch('/status', { headers: headers }).then(function (r) { return r.json(); }).then(function (data) {
       statusEl.textContent = JSON.stringify(data, null, 2);
     }).catch(function (err) { statusEl.textContent = '取得失敗: ' + err; });
-    fetch('/api/logs').then(function (r) { return r.json(); }).then(function (data) {
+    fetch('/api/logs', { headers: headers }).then(function (r) { return r.json(); }).then(function (data) {
       logsEl.textContent = (data.logs || []).join('\\n');
     }).catch(function () { /* keep previous logs */ });
   }
@@ -774,9 +779,25 @@ class Daemon {
     });
   }
 
+  _isLocalRequest(req) {
+    const host = String(req.headers.host || '').toLowerCase();
+    const hostname = host.startsWith('[') ? host.slice(1, host.indexOf(']')) : host.split(':')[0];
+    if (!['127.0.0.1', 'localhost', '::1'].includes(hostname)) return false;
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const o = new URL(origin);
+        if (!['127.0.0.1', 'localhost', '::1'].includes(o.hostname.toLowerCase())) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
   _authorized(req) {
     const token = this.config.gatewayToken;
-    if (!token) return true; // no token: localhost-only deployment assumed
+    if (!token) return this._isLocalRequest(req);
     const header = req.headers.authorization || '';
     const expected = Buffer.from(`Bearer ${token}`, 'utf8');
     const actual = Buffer.from(header, 'utf8');
@@ -788,6 +809,10 @@ class Daemon {
     const pathname = url.pathname;
 
     if (req.method === 'GET') {
+      // The control UI shell itself contains no data; API GETs require auth.
+      if (pathname !== '/' && !this._authorized(req)) {
+        return this._sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      }
       if (pathname === '/') {
         const html = controlUiHtml();
         res.writeHead(200, {
@@ -807,15 +832,20 @@ class Daemon {
       return this._sendJson(res, 405, { ok: false, error: 'method not allowed' });
     }
 
-    // All POST routes require the gateway token when one is configured.
-    if (!this._authorized(req)) {
+    const channelMatch = /^\/channels\/(telegram|discord|slack|line)$/.exec(pathname);
+    // Channel webhooks from external services cannot send the gateway
+    // token; they are allowed past it only when the channel itself is
+    // authenticated (LINE signature / configured webhook secret, verified
+    // in Channels.handleWebhook). Everything else requires authorization.
+    const channelAuthed = channelMatch && this.channels
+      && typeof this.channels.hasWebhookAuth === 'function'
+      && this.channels.hasWebhookAuth(channelMatch[1]);
+    if (!channelAuthed && !this._authorized(req)) {
       return this._sendJson(res, 401, { ok: false, error: 'unauthorized' });
     }
 
     const rawBody = await this._readBody(req);
 
-    // Channel webhooks need the exact raw body (LINE signature check).
-    const channelMatch = /^\/channels\/(telegram|discord|slack|line)$/.exec(pathname);
     if (channelMatch) {
       if (!this.channels || typeof this.channels.handleWebhook !== 'function') {
         return this._sendJson(res, 503, { ok: false, error: 'channels not configured' });
