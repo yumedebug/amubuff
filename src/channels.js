@@ -7,11 +7,20 @@
 //
 // Config shape:
 //   {
-//     telegram: { token, allowFrom: [] },          // bot token; allowFrom = user/chat ids or usernames
-//     discord:  { webhookUrl },                    // incoming webhook URL (send) + webhook payloads (receive)
-//     slack:    { webhookUrl },                    // incoming webhook URL (send) + webhook payloads (receive)
+//     telegram: { token, allowFrom: [], webhookSecret }, // webhookSecret = setWebhook secret_token
+//     discord:  { webhookUrl, publicKey },         // send via incoming webhook; receive via
+//                                                  // Interactions endpoint (Ed25519 public key)
+//     slack:    { webhookUrl, signingSecret },     // send via incoming webhook; receive via
+//                                                  // Events API / slash commands (signing secret)
 //     line:     { channelAccessToken, channelSecret },
 //   }
+// Inbound authentication only counts when it is a scheme the real service
+// actually sends: LINE HMAC signature, Slack signing-secret HMAC, Discord
+// Ed25519 interaction signature, Telegram secret-token header. A custom
+// header (the old discord/slack webhookSecret) cannot be sent by Discord
+// or Slack, so it is ignored there and no longer bypasses the daemon's
+// gateway-token gate; without a real signature configured, inbound
+// Discord/Slack requests fail closed at that gate.
 // A channel with missing credentials is simply disabled; send methods then
 // resolve to { ok: false, error: 'not configured' } instead of throwing.
 //
@@ -42,6 +51,48 @@ function verifyLineSignature(rawBody, signature, secret) {
   return crypto.timingSafeEqual(actual, expected);
 }
 
+// Verify a Slack request signature:
+//   x-slack-signature: v0=<hex HMAC-SHA256(signingSecret, "v0:{ts}:{rawBody}")>
+//   x-slack-request-timestamp: <unix seconds>
+// Requests older than five minutes are rejected (replay window, per
+// Slack's verification guidance).
+function verifySlackSignature(rawBody, timestamp, signature, signingSecret, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!signingSecret || !signature || !timestamp) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) return false;
+  const body = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody ?? ''), 'utf8');
+  const expected = 'v0=' + crypto.createHmac('sha256', signingSecret)
+    .update(`v0:${timestamp}:`, 'utf8')
+    .update(body)
+    .digest('hex');
+  const actualBuf = Buffer.from(String(signature), 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  return actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+// Verify a Discord interaction signature: Ed25519 over
+// "{x-signature-timestamp}{rawBody}", signed with the application's
+// private key; publicKey is the hex public key from the developer portal.
+function verifyDiscordSignature(rawBody, timestamp, signature, publicKey) {
+  if (!publicKey || !signature || !timestamp) return false;
+  const pubHex = String(publicKey).trim();
+  const sigHex = String(signature).trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(pubHex) || !/^[0-9a-fA-F]{128}$/.test(sigHex)) return false;
+  try {
+    // Wrap the raw 32-byte Ed25519 key in an SPKI DER header for Node.
+    const der = Buffer.concat([
+      Buffer.from('302a300506032b6570032100', 'hex'),
+      Buffer.from(pubHex, 'hex'),
+    ]);
+    const key = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    const body = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody ?? ''), 'utf8');
+    const message = Buffer.concat([Buffer.from(String(timestamp), 'utf8'), body]);
+    return crypto.verify(null, message, key, Buffer.from(sigHex, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
 function headerValue(headers, name) {
   if (!headers) return undefined;
   if (typeof headers.get === 'function') return headers.get(name) || undefined;
@@ -69,6 +120,31 @@ function parseBody(rawBody) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Pull the request text out of a Discord interaction: a slash-command
+// string option (preferring text/prompt/message/content, searching
+// subcommand options too) or a modal text input value.
+function extractDiscordText(body) {
+  const data = (body && body.data) || {};
+  const options = [];
+  const collect = (list) => {
+    for (const opt of Array.isArray(list) ? list : []) {
+      if (!opt || typeof opt !== 'object') continue;
+      if (typeof opt.value === 'string') options.push(opt);
+      collect(opt.options);
+    }
+  };
+  collect(data.options);
+  const preferred = options.find((o) => ['text', 'prompt', 'message', 'content'].includes(o.name));
+  const chosen = preferred || options[0];
+  if (chosen && chosen.value.trim()) return chosen.value.trim();
+  for (const row of Array.isArray(data.components) ? data.components : []) {
+    for (const comp of (row && Array.isArray(row.components)) ? row.components : []) {
+      if (comp && typeof comp.value === 'string' && comp.value.trim()) return comp.value.trim();
+    }
+  }
+  return '';
+}
+
 class Channels {
   constructor({ config = {}, onMessage = null, fetchImpl = fetch, log = null } = {}) {
     this.config = config || {};
@@ -76,6 +152,7 @@ class Channels {
     this.fetchImpl = fetchImpl;
     this.log = typeof log === 'function' ? log : () => {};
     this._polling = null; // { stopped, controller, promise, offset }
+    this._seenWebhookIds = new Set(); // Slack event_id / Discord interaction id dedupe
   }
 
   // --- configuration -------------------------------------------------------
@@ -103,8 +180,14 @@ class Channels {
   enabledChannels() {
     const enabled = [];
     if (this._telegram()) enabled.push('telegram');
-    if (this._discord()) enabled.push('discord');
-    if (this._slack()) enabled.push('slack');
+    // Receive-only setups count as enabled: Discord interactions can be
+    // answered by editing the deferred response, without an incoming
+    // webhook URL, and Slack events can be received with only a signing
+    // secret (replies still need webhookUrl).
+    const discord = this.config.discord || {};
+    if (discord.webhookUrl || discord.publicKey) enabled.push('discord');
+    const slack = this.config.slack || {};
+    if (slack.webhookUrl || slack.signingSecret) enabled.push('slack');
     if (this._line()) enabled.push('line');
     return enabled;
   }
@@ -113,34 +196,56 @@ class Channels {
     return this.enabledChannels().includes(channel);
   }
 
-  // Whether inbound webhooks for this channel carry verifiable
-  // authentication: LINE signature secret, or a configured webhookSecret
-  // (sent as x-amubuff-webhook-secret, or Telegram's secret-token header).
+  // Whether inbound webhooks for this channel carry authentication the
+  // real service actually sends, verified in handleWebhook. The daemon
+  // lets such webhooks past the gateway token; anything else must pass
+  // the gateway/local gate, so unauthenticated Discord/Slack endpoints
+  // fail closed instead of trusting a header those services never send.
   hasWebhookAuth(channel) {
     const c = this.config[channel] || {};
-    if (channel === 'line') return Boolean(c.channelSecret);
-    return Boolean(c.webhookSecret);
+    switch (channel) {
+      case 'line': return Boolean(c.channelSecret);
+      case 'telegram': return Boolean(c.webhookSecret);
+      case 'slack': return Boolean(c.signingSecret);
+      case 'discord': return Boolean(c.publicKey);
+      default: return false;
+    }
   }
 
+  // Telegram's secret_token is the only shared-secret header a real
+  // service sends. LINE/Slack/Discord signatures are checked in their
+  // handlers; a discord/slack webhookSecret is ignored (see header note).
   _webhookSecretOk(channel, headers) {
-    const c = this.config[channel] || {};
+    if (channel !== 'telegram') return true;
+    const c = this.config.telegram || {};
     if (!c.webhookSecret) return true; // not configured: daemon gate decides
-    const provided = channel === 'telegram'
-      ? headerValue(headers, 'x-telegram-bot-api-secret-token')
-      : headerValue(headers, 'x-amubuff-webhook-secret');
+    const provided = headerValue(headers, 'x-telegram-bot-api-secret-token');
     if (!provided) return false;
     const expected = Buffer.from(String(c.webhookSecret), 'utf8');
     const actual = Buffer.from(String(provided), 'utf8');
     return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
   }
 
+  // True when this webhook id was already processed (Slack retries and
+  // Discord replays must not run the agent twice). Bounded FIFO set.
+  _seenOnce(key) {
+    if (!key) return false;
+    const id = String(key);
+    if (this._seenWebhookIds.has(id)) return true;
+    this._seenWebhookIds.add(id);
+    if (this._seenWebhookIds.size > 1000) {
+      this._seenWebhookIds.delete(this._seenWebhookIds.values().next().value);
+    }
+    return false;
+  }
+
   // --- sending -------------------------------------------------------------
 
-  async _post(url, payload, headers = {}) {
+  async _post(url, payload, headers = {}, method = 'POST') {
     let res;
     try {
       res = await this.fetchImpl(url, {
-        method: 'POST',
+        method,
         headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify(payload),
       });
@@ -210,6 +315,19 @@ class Channels {
       case 'telegram':
         return this.sendTelegram(message.chatId ?? message.replyToken ?? message.sender, text);
       case 'discord':
+        // Edit the deferred interaction response into the answer: works
+        // without an incoming webhook URL and lands in the channel the
+        // command was invoked from.
+        if (message.interactionToken && message.applicationId) {
+          const appId = encodeURIComponent(String(message.applicationId));
+          const token = encodeURIComponent(String(message.interactionToken));
+          return this._post(
+            `https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`,
+            { content: String(text ?? '') },
+            {},
+            'PATCH',
+          );
+        }
         return this.sendDiscord(text);
       case 'slack':
         return this.sendSlack(text);
@@ -239,8 +357,9 @@ class Channels {
       }
       switch (channel) {
         case 'discord':
+          return await this._handleDiscordWebhook(headers, rawBody);
         case 'slack':
-          return await this._handleGenericWebhook(channel, rawBody);
+          return await this._handleSlackWebhook(headers, rawBody);
         case 'line':
           return await this._handleLineWebhook(headers, rawBody);
         case 'telegram':
@@ -265,6 +384,121 @@ class Channels {
     const sender = body.user_id ?? body.username ?? body.user_name ?? null;
     const handled = (await this._emit({ channel, sender, text, replyToken: null })) ? 1 : 0;
     return { ok: true, handled };
+  }
+
+  // Slack Events API / slash commands. When a signing secret is
+  // configured the HMAC signature is mandatory; without one the daemon
+  // gate has already decided (gateway token / localhost), and only the
+  // legacy generic payload shape is expected.
+  async _handleSlackWebhook(headers, rawBody) {
+    const c = this.config.slack || {};
+    if (c.signingSecret) {
+      const ok = verifySlackSignature(
+        rawBody,
+        headerValue(headers, 'x-slack-request-timestamp'),
+        headerValue(headers, 'x-slack-signature'),
+        c.signingSecret,
+      );
+      if (!ok) return { ok: false, handled: 0, error: 'invalid signature' };
+    }
+    let body = parseBody(rawBody);
+    if (!body) {
+      // Slash commands arrive form-encoded: command=/amubuff&text=...&user_id=U...
+      const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody ?? '');
+      const form = new URLSearchParams(text);
+      if (form.has('text') || form.has('user_id') || form.has('command')) {
+        body = Object.fromEntries(form.entries());
+      }
+    }
+    if (!body) return { ok: false, handled: 0, error: 'invalid JSON' };
+    if (body.type === 'url_verification') {
+      return { ok: true, handled: 0, response: { challenge: body.challenge } };
+    }
+    if (body.type === 'event_callback') {
+      const event = body.event || {};
+      // Ignore our own / other bots' messages and edits, or the reply
+      // posted via the incoming webhook would retrigger the agent.
+      if (event.bot_id || ['bot_message', 'message_changed', 'message_deleted'].includes(event.subtype)) {
+        return { ok: true, handled: 0 };
+      }
+      if (!['message', 'app_mention'].includes(event.type)) return { ok: true, handled: 0 };
+      const text = typeof event.text === 'string'
+        ? event.text.replace(/^<@[^>]+>\s*/, '').trim()
+        : '';
+      if (!text) return { ok: true, handled: 0 };
+      if (this._seenOnce(body.event_id && `slack:${body.event_id}`)) {
+        return { ok: true, handled: 0 };
+      }
+      const handled = (await this._emit({
+        channel: 'slack', sender: event.user ?? null, text, replyToken: null,
+      })) ? 1 : 0;
+      return { ok: true, handled };
+    }
+    // Legacy generic payload (local relay / tests): { text, user_id|user_name }.
+    const text = body.text ?? body.content;
+    if (typeof text !== 'string' || text === '') {
+      return { ok: false, handled: 0, error: 'no text' };
+    }
+    const sender = body.user_id ?? body.user_name ?? body.username ?? null;
+    const handled = (await this._emit({ channel: 'slack', sender, text, replyToken: null })) ? 1 : 0;
+    return { ok: true, handled };
+  }
+
+  // Discord Interactions endpoint. When a public key is configured the
+  // Ed25519 signature is mandatory (Discord also probes with signed
+  // PINGs and invalid signatures when the URL is saved). Commands are
+  // acked immediately with a deferred response (type 5); the agent's
+  // answer later edits that deferred response. Without a public
+  // key the daemon gate has already decided and only the legacy generic
+  // payload shape is expected.
+  async _handleDiscordWebhook(headers, rawBody) {
+    const c = this.config.discord || {};
+    if (c.publicKey) {
+      const ok = verifyDiscordSignature(
+        rawBody,
+        headerValue(headers, 'x-signature-timestamp'),
+        headerValue(headers, 'x-signature-ed25519'),
+        c.publicKey,
+      );
+      if (!ok) return { ok: false, handled: 0, error: 'invalid signature' };
+    }
+    const body = parseBody(rawBody);
+    if (!body) return { ok: false, handled: 0, error: 'invalid JSON' };
+    if (body.type === 1) return { ok: true, handled: 0, response: { type: 1 } }; // PING -> PONG
+    if (body.type === 2 || body.type === 5) {
+      const text = extractDiscordText(body);
+      if (!text) {
+        return {
+          ok: true,
+          handled: 0,
+          response: {
+            type: 4,
+            data: { content: 'text オプションに依頼内容を入れてください', flags: 64 },
+          },
+        };
+      }
+      if (this._seenOnce(body.id && `discord:${body.id}`)) {
+        return { ok: true, handled: 0, response: { type: 5 } };
+      }
+      const sender = (body.member && body.member.user && body.member.user.id)
+        ?? (body.user && body.user.id)
+        ?? null;
+      const handled = (await this._emit({
+        channel: 'discord',
+        sender,
+        text,
+        replyToken: null,
+        interactionToken: body.token ?? null,
+        applicationId: body.application_id ?? null,
+      })) ? 1 : 0;
+      return { ok: true, handled, response: { type: 5 } };
+    }
+    if (typeof body.type === 'number') {
+      // Unsupported interaction type: ack so Discord does not retry.
+      return { ok: true, handled: 0, response: { type: 5 } };
+    }
+    // Legacy generic payload (local relay / tests): { content, user_id|username }.
+    return this._handleGenericWebhook('discord', rawBody);
   }
 
   async _handleLineWebhook(headers, rawBody) {
@@ -430,4 +664,4 @@ class Channels {
   }
 }
 
-module.exports = { Channels, verifyLineSignature };
+module.exports = { Channels, verifyLineSignature, verifySlackSignature, verifyDiscordSignature };

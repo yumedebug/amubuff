@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { generateDiff } = require('./diff');
-const { compileGlob, matchGlob, walkFiles, isProbablyBinary, formatBytes } = require('./glob');
+const { compileGlob, matchGlob, walkFiles, isProbablyBinary, formatBytes, isSecretPath, isInsideDir, createScanFilter } = require('./glob');
 
 const MAX_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 5 * 1024 * 1024;
@@ -28,20 +28,6 @@ function expandHome(p) {
   if (p === '~') return os.homedir();
   if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
   return p;
-}
-
-const SECRET_BASENAME_RE = /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\..*)?|\.netrc|\.npmrc|\.pypirc)$/i;
-const SECRET_DIR_RE = /(^|[\\/])(\.ssh|\.aws|\.gnupg)([\\/]|$)/;
-
-function isSecretPath(abs) {
-  const base = path.basename(String(abs || ''));
-  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') return false;
-  return SECRET_BASENAME_RE.test(base) || SECRET_DIR_RE.test(String(abs || ''));
-}
-
-function isInsideDir(dir, abs) {
-  const rel = path.relative(dir, abs);
-  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
 }
 
 // Resolve a tool path and enforce the workspace boundary. Symlinks are
@@ -83,6 +69,16 @@ function pathOptions(ctx) {
 
 function assertNotSecret(abs, rel) {
   if (isSecretPath(abs)) throw new Error(`Refusing to read a secret-looking file: ${rel}`);
+  // A symlink with an innocuous name must not smuggle in a secret file:
+  // check the real target too, not just the lexical path.
+  try {
+    if (isSecretPath(fs.realpathSync(abs))) {
+      throw new Error(`Refusing to read a secret-looking file: ${rel}`);
+    }
+  } catch (err) {
+    if (err && /secret-looking/.test(err.message)) throw err;
+    // Missing file: the caller's own stat reports it.
+  }
 }
 
 function toDisplayPath(cwd, abs) {
@@ -621,9 +617,12 @@ function buildBuiltinDescriptors() {
         if (includeCompiled && !matchGlob(candidates[0].rel, includeCompiled)) candidates = [];
       } else if (stat.isDirectory()) {
         const walked = walkFiles(targetAbs, { maxFiles: 100000 });
+        // Every candidate gets the read tool's boundary + secret checks,
+        // symlink target included (walkFiles lists symlinked files).
+        const scannable = createScanFilter(ctx.cwd, pathOptions(ctx));
         candidates = [];
         for (const rel of walked.files) {
-          if (isSecretPath(rel)) continue;
+          if (!scannable(path.join(targetAbs, rel))) continue;
           if (includeCompiled && !matchGlob(rel, includeCompiled)) continue;
           candidates.push({ rel, abs: path.join(targetAbs, rel) });
         }
@@ -697,14 +696,17 @@ function buildBuiltinDescriptors() {
       } catch {
         throw new Error(`Path not found: ${toDisplayPath(ctx.cwd, rootAbs)}`);
       }
+      const scannable = createScanFilter(ctx.cwd, pathOptions(ctx));
       if (!stat.isDirectory()) {
         const rel = path.basename(rootAbs);
-        return matchGlob(rel, compiled) ? toDisplayPath(ctx.cwd, rootAbs) : 'No files found matching pattern.';
+        return scannable(rootAbs) && matchGlob(rel, compiled)
+          ? toDisplayPath(ctx.cwd, rootAbs)
+          : 'No files found matching pattern.';
       }
       const walked = walkFiles(rootAbs, { maxFiles: MAX_GLOB_SCAN });
       const found = [];
       for (const rel of walked.files) {
-        if (isSecretPath(rel)) continue;
+        if (!scannable(path.join(rootAbs, rel))) continue;
         if (!matchGlob(rel, compiled)) continue;
         let mtime = 0;
         try {
@@ -821,7 +823,7 @@ function buildBuiltinDescriptors() {
     {}, [], () => 'repository map',
     async (_args, ctx) => {
       const { buildRepoMap } = require('./search');
-      return truncateMiddle(buildRepoMap(ctx.cwd), ctx.config.toolOutputChars);
+      return truncateMiddle(buildRepoMap(ctx.cwd, { allowOutside: pathOptions(ctx).allowOutside }), ctx.config.toolOutputChars);
     });
 
   simple('code_search', null,
@@ -830,7 +832,7 @@ function buildBuiltinDescriptors() {
     (a) => String((a && a.query) || ''),
     async (args, ctx) => {
       const { bm25Search } = require('./search');
-      const hits = bm25Search(ctx.cwd, requireString(args, 'query'), { limit: Number(args.limit) || 10 });
+      const hits = bm25Search(ctx.cwd, requireString(args, 'query'), { limit: Number(args.limit) || 10, allowOutside: pathOptions(ctx).allowOutside });
       if (!hits.length) return 'No relevant code found.';
       return truncateMiddle(hits.map((h) => `${h.file}:${h.line} (score ${h.score.toFixed(2)}) ${h.snippet}`).join('\n'), ctx.config.toolOutputChars);
     });

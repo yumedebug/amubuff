@@ -463,15 +463,25 @@ amubuff daemon run       # フォアグラウンド（systemd等向け）
 
 ```bash
 export TELEGRAM_BOT_TOKEN=...        # Bot API long-polling で受信し返信
-export DISCORD_WEBHOOK_URL=...       # incoming webhook へ送信
-export SLACK_WEBHOOK_URL=...
+export DISCORD_WEBHOOK_URL=...       # incoming webhook へ送信（任意）
+export DISCORD_PUBLIC_KEY=...        # Discord受信（Interactions）の署名検証用公開鍵
+export SLACK_WEBHOOK_URL=...         # incoming webhook へ送信（返信に必要）
+export SLACK_SIGNING_SECRET=...      # Slack受信（Events API）の署名検証用
 export LINE_CHANNEL_ACCESS_TOKEN=...
 export LINE_CHANNEL_SECRET=...       # 署名検証に使用
 amubuff daemon start
 ```
 
-受信webhookはデーモンの `POST /channels/discord` / `/channels/slack` / `/channels/line` で受けます
-（LINEは署名検証付き）。実サービスとの接続は未検証です（コードとフェイクでのテストまで）。
+受信はデーモンの `POST /channels/<channel>` で受け、キュー経由で実行して同じチャネルへ返信します。
+認証は実サービスが実際に送る方式だけを認めます: LINEはチャネルシークレットのHMAC署名、
+Slackは Events API / スラッシュコマンドの Signing Secret（HMAC、`url_verification` 応答付き。受信URLに
+`/channels/slack` を指定）、Discordは Interactions Endpoint URL に `/channels/discord` を指定し
+Ed25519署名を検証（PING応答・deferred ack付き。スラッシュコマンドの `text` オプションが依頼文になり、
+回答は deferred 応答を編集して返ります）、Telegramは polling か `setWebhook` の `secret_token`
+（`.amubuff/channels.json` の `telegram.webhookSecret`）。
+Discord/Slackの旧 `webhookSecret`（カスタムヘッダ）は実サービスが送れないため認証として扱いません。
+署名用の設定がないチャネルへの受信は、ゲートウェイ（`AMUBUFF_GATEWAY_TOKEN` / localhost判定）を
+通らない限り拒否されます（fail-closed）。実サービスとの接続は未検証です（コードとフェイクでのテストまで）。
 
 ### 永続メモリとスキル
 

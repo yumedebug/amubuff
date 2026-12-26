@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const { walkFiles, isProbablyBinary, DEFAULT_IGNORED_DIRS } = require('./glob');
+const { walkFiles, isProbablyBinary, createScanFilter, DEFAULT_IGNORED_DIRS } = require('./glob');
 
 const IGNORED_DIRS = new Set([
   ...DEFAULT_IGNORED_DIRS,
@@ -105,12 +105,17 @@ function tokenize(text) {
   return tokens;
 }
 
-function listFiles(cwd, maxFiles) {
+function listFiles(cwd, maxFiles, options = {}) {
   // Walk a bit beyond the cap so the alphabetical slice is stable, but do
   // not enumerate an unbounded tree just to build a map.
   const walkCap = Math.min(Math.max(maxFiles * 10, maxFiles), 20000);
   const { files, truncated } = walkFiles(cwd, { ignoreDirs: IGNORED_DIRS, maxFiles: walkCap });
-  return { files: files.slice(0, maxFiles), truncated: truncated || files.length > maxFiles, total: files.length };
+  // Same boundary + secret-file rules as the read tool, applied to every
+  // candidate (symlink target included) before the cap, so .env and
+  // symlinks escaping the workspace never reach the map or the snippets.
+  const scannable = createScanFilter(cwd, { allowOutside: Boolean(options.allowOutside) });
+  const allowed = files.filter((file) => scannable(path.join(cwd, file)));
+  return { files: allowed.slice(0, maxFiles), truncated: truncated || allowed.length > maxFiles, total: allowed.length };
 }
 
 function readTextFile(absPath) {
@@ -154,7 +159,7 @@ function extractSymbols(content, maxSymbols = 40) {
  */
 function buildRepoMap(cwd, options = {}) {
   const maxFiles = Number.isFinite(options.maxFiles) && options.maxFiles > 0 ? Math.floor(options.maxFiles) : 200;
-  const { files, truncated } = listFiles(cwd, maxFiles);
+  const { files, truncated } = listFiles(cwd, maxFiles, options);
 
   const lines = [];
   lines.push(`# Repository map (${files.length} files${truncated ? ', truncated' : ''})`);
@@ -198,7 +203,7 @@ function bm25Search(cwd, query, options = {}) {
   if (!queryTokens.length) return [];
   const queryLower = String(query).trim().toLowerCase();
 
-  const { files } = listFiles(cwd, MAX_SEARCH_FILES);
+  const { files } = listFiles(cwd, MAX_SEARCH_FILES, options);
   const docs = [];
   for (const file of files) {
     const ext = path.extname(file).toLowerCase();

@@ -168,3 +168,59 @@ test('permission decision is fail-closed', withTmpDir(async (dir) => {
     assert.equal(decision, 'no', String(bad));
   }
 }));
+
+test('scan tools enforce boundary and secret rules on symlink targets', withTmpDir(async (dir) => {
+  const os = require('os');
+  const { buildRepoMap, bm25Search } = require('../src/search');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'amubuff-out-'));
+  try {
+    writeFile(dir, '.env', 'API_KEY=envsecretvalue\n');
+    writeFile(dir, 'app.js', 'const normalMarker = 1;\n');
+    fs.writeFileSync(path.join(outside, 'outside.txt'), 'outsidesecretvalue\n');
+    fs.writeFileSync(path.join(outside, 'evil.js'), 'const zzzoutsideonly = 1;\n');
+    // Innocuous names pointing at a secret file / outside the workspace.
+    fs.symlinkSync(path.join(dir, '.env'), path.join(dir, 'notes.txt'));
+    fs.symlinkSync(path.join(outside, 'outside.txt'), path.join(dir, 'linked.txt'));
+    fs.symlinkSync(path.join(outside, 'evil.js'), path.join(dir, 'code.js'));
+    // A symlink that stays inside the workspace is still fine.
+    fs.symlinkSync(path.join(dir, 'app.js'), path.join(dir, 'alias.js'));
+
+    const ctx = ctxFor(dir);
+    for (const pattern of ['envsecretvalue', 'outsidesecretvalue', 'zzzoutsideonly']) {
+      const grep = await BUILTIN_DESCRIPTORS.grep.execute({ pattern }, ctx);
+      assert.match(grep, /No matches/, pattern);
+    }
+    const grepOk = await BUILTIN_DESCRIPTORS.grep.execute({ pattern: 'normalMarker' }, ctx);
+    assert.match(grepOk, /app\.js/);
+    assert.match(grepOk, /alias\.js/);
+
+    const glob = await BUILTIN_DESCRIPTORS.glob.execute({ pattern: '**/*' }, ctx);
+    assert.doesNotMatch(glob, /\.env|notes\.txt|linked\.txt|code\.js/);
+    assert.match(glob, /alias\.js/);
+    assert.equal(
+      await BUILTIN_DESCRIPTORS.glob.execute({ pattern: '.env', path: '.env' }, ctx),
+      'No files found matching pattern.'
+    );
+
+    const map = buildRepoMap(dir);
+    assert.doesNotMatch(map, /\.env|notes\.txt|linked\.txt|code\.js|zzzoutsideonly|envsecretvalue/);
+    assert.match(map, /alias\.js/);
+
+    assert.deepEqual(bm25Search(dir, 'envsecretvalue'), []);
+    assert.deepEqual(bm25Search(dir, 'outsidesecretvalue'), []);
+    assert.deepEqual(bm25Search(dir, 'zzzoutsideonly'), []);
+    assert.ok(bm25Search(dir, 'normalMarker').length >= 1);
+
+    // read through an innocuous symlink to .env is refused too.
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.read.execute({ path: 'notes.txt' }, ctx),
+      /secret/
+    );
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.grep.execute({ pattern: 'envsecretvalue', path: 'notes.txt' }, ctx),
+      /secret/
+    );
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}));

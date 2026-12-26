@@ -123,7 +123,9 @@ function loadChannelsConfig(cwd, env) {
   // Environment variables fill in / override file values (secrets stay out of git).
   if (env.TELEGRAM_BOT_TOKEN) cfg.telegram = { ...(cfg.telegram || {}), token: env.TELEGRAM_BOT_TOKEN };
   if (env.DISCORD_WEBHOOK_URL) cfg.discord = { ...(cfg.discord || {}), webhookUrl: env.DISCORD_WEBHOOK_URL };
+  if (env.DISCORD_PUBLIC_KEY) cfg.discord = { ...(cfg.discord || {}), publicKey: env.DISCORD_PUBLIC_KEY };
   if (env.SLACK_WEBHOOK_URL) cfg.slack = { ...(cfg.slack || {}), webhookUrl: env.SLACK_WEBHOOK_URL };
+  if (env.SLACK_SIGNING_SECRET) cfg.slack = { ...(cfg.slack || {}), signingSecret: env.SLACK_SIGNING_SECRET };
   if (env.LINE_CHANNEL_ACCESS_TOKEN || env.LINE_CHANNEL_SECRET) {
     cfg.line = { ...(cfg.line || {}) };
     if (env.LINE_CHANNEL_ACCESS_TOKEN) cfg.line.channelAccessToken = env.LINE_CHANNEL_ACCESS_TOKEN;

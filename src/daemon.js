@@ -11,7 +11,9 @@
 //
 // Auth: when config.gatewayToken is set, every route (GET included)
 // requires `Authorization: Bearer <token>`, except channel webhooks that
-// carry their own authentication (LINE signature, webhook secret).
+// carry their own verifiable authentication (LINE signature, Slack
+// signing secret, Discord Ed25519 public key, Telegram secret token).
+// A custom header the real service cannot send does not count.
 // Without a token, only requests with a localhost Host header and a
 // localhost/absent Origin are accepted, which blocks DNS-rebinding and
 // cross-site requests from a browser. Do not expose it on a public
@@ -156,7 +158,7 @@ function cronMatches(expr, date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
   switch (schedule.type) {
     case 'every': {
-      const totalMinutes = Math.floor(d.getTime() / 60000);
+      const totalMinutes = d.getHours() * 60 + d.getMinutes();
       return totalMinutes % schedule.intervalMinutes === 0;
     }
     case 'daily':
@@ -232,7 +234,7 @@ class TaskQueue {
     fs.renameSync(tmp, this.file);
   }
 
-  add(text, source = 'manual') {
+  add(text, source = 'manual', meta = {}) {
     taskCounter++;
     const task = {
       id: `${Date.now().toString(36)}-${taskCounter.toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
@@ -241,6 +243,14 @@ class TaskQueue {
       status: 'pending',
       createdAt: new Date().toISOString(),
     };
+    // Channel routing identity, persisted with the task so sender-based
+    // profile routes still apply if the daemon restarts before running
+    // it. Only these two fields are taken from meta: a channel sender
+    // must not be able to inject e.g. a profile name or auto-approve.
+    if (meta && typeof meta.channel === 'string' && meta.channel) task.channel = meta.channel;
+    if (meta && (typeof meta.sender === 'string' || typeof meta.sender === 'number')) {
+      task.sender = meta.sender;
+    }
     this.tasks.push(task);
     this._save();
     return { ...task };
@@ -588,8 +598,8 @@ class Daemon {
 
   // --- queue processing ----------------------------------------------------
 
-  enqueue(text, source = 'manual', replyCallback = null) {
-    const task = this.queue.add(text, source);
+  enqueue(text, source = 'manual', replyCallback = null, meta = {}) {
+    const task = this.queue.add(text, source, meta);
     if (replyCallback) this._replyCallbacks.set(task.id, replyCallback);
     this._kickQueue();
     return task;
@@ -611,7 +621,13 @@ class Daemon {
         if (!task) break;
         this.queue.markRunning(task.id);
         try {
-          const result = await this.runTask(task.text, { source: task.source, taskId: task.id });
+          const result = await this.runTask(task.text, {
+            source: task.source,
+            taskId: task.id,
+            // Sender identity for profile routing (routes in profiles.json).
+            ...(task.channel !== undefined ? { channel: task.channel } : {}),
+            ...(task.sender !== undefined ? { sender: task.sender } : {}),
+          });
           const text = result == null ? '' : String(result);
           this.queue.markDone(task.id, text);
           this.log(`[daemon] task ${task.id} done (${task.source})`);
@@ -648,7 +664,7 @@ class Daemon {
         ? `エラー: ${error && error.message ? error.message : error}`
         : (result || '(no response)');
       await this.channels.reply(message, text);
-    });
+    }, { channel: message.channel, sender: message.sender });
     return { ok: true };
   }
 
@@ -835,8 +851,10 @@ class Daemon {
     const channelMatch = /^\/channels\/(telegram|discord|slack|line)$/.exec(pathname);
     // Channel webhooks from external services cannot send the gateway
     // token; they are allowed past it only when the channel itself is
-    // authenticated (LINE signature / configured webhook secret, verified
-    // in Channels.handleWebhook). Everything else requires authorization.
+    // authenticated with a scheme the real service actually sends (LINE /
+    // Slack / Discord signatures, Telegram secret token; verified in
+    // Channels.handleWebhook). Everything else requires authorization,
+    // so an unauthenticated Discord/Slack endpoint fails closed.
     const channelAuthed = channelMatch && this.channels
       && typeof this.channels.hasWebhookAuth === 'function'
       && this.channels.hasWebhookAuth(channelMatch[1]);
@@ -855,6 +873,9 @@ class Daemon {
         rawBody,
       });
       const status = result.ok ? 200 : (result.error === 'invalid signature' ? 401 : 400);
+      // Slack url_verification and Discord interaction acks require a
+      // specific response body instead of our { ok, handled } shape.
+      if (result.response !== undefined) return this._sendJson(res, status, result.response);
       return this._sendJson(res, status, result);
     }
 

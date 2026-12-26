@@ -39,6 +39,8 @@ const HELP = `amubuff v${VERSION} — ゼロ依存のターミナル AI コー�
   AMUBUFF_INPUT_PRICE    入力 100万トークンあたりの USD 単価（コスト概算用）
   AMUBUFF_OUTPUT_PRICE   出力 100万トークンあたりの USD 単価
   AMUBUFF_MOCK=1         --mock と同じ
+  SLACK_SIGNING_SECRET   Slack受信（Events API）の署名検証用
+  DISCORD_PUBLIC_KEY     Discord受信（Interactions）の署名検証用公開鍵
   その他は README を参照。
 
 例:
@@ -234,23 +236,12 @@ async function handleSubcommand(argv) {
       let channels = null;
       try {
         const { Channels } = require('../src/channels');
-        channels = new Channels({
-          config: config.channels,
-          log,
-          onMessage: async (msg) => {
-            const result = await runTask(msg.text, { channel: msg.channel, sender: msg.sender, source: msg.channel });
-            try {
-              if (msg.channel === 'telegram') await channels.sendTelegram(msg.sender, result);
-              else if (msg.channel === 'discord') await channels.sendDiscord(result);
-              else if (msg.channel === 'slack') await channels.sendSlack(result);
-              else if (msg.channel === 'line' && msg.replyToken) await channels.replyLine(msg.replyToken, result);
-              else if (msg.channel === 'line') await channels.sendLine(msg.sender, result);
-            } catch (err) {
-              log(`channel reply error: ${err.message}`);
-            }
-            return result;
-          },
-        });
+        // No onMessage here: the Daemon wires channel messages into its
+        // queue (handleChannelMessage), which carries channel+sender to
+        // runTask for profile routing, acks webhooks immediately (Slack
+        // and Discord time out slow acks and retry), and replies on the
+        // originating channel when the task finishes.
+        channels = new Channels({ config: config.channels, log });
       } catch (err) {
         log(`channels disabled: ${err.message}`);
       }

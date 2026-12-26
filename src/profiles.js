@@ -74,17 +74,32 @@ function resolveProfile(data, options = {}) {
   const routes = (data && data.routes) || [];
   const { channel, sender, name } = options;
 
+  // Own-property lookup only: "__proto__" / "constructor" / "toString"
+  // must not resolve through Object.prototype into an unrestricted
+  // profile when no such profile is actually defined.
+  const lookup = (profileName) => {
+    if (!Object.prototype.hasOwnProperty.call(profiles, profileName)) return null;
+    const profile = profiles[profileName];
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null;
+    return { name: profileName, ...profile };
+  };
+
   if (name !== undefined && name !== null && name !== '') {
-    const profile = profiles[name];
-    return profile ? { name, ...profile } : null;
+    return lookup(name);
+  }
+
+  // No sender identity, no route: a missing sender must not match a
+  // route whose sender is literally "null"/"undefined" via String().
+  if (channel === undefined || channel === null || sender === undefined || sender === null) {
+    return null;
   }
 
   for (const route of routes) {
     if (route.channel === undefined || route.sender === undefined) continue;
     if (String(route.channel) !== String(channel)) continue;
     if (String(route.sender) !== String(sender)) continue;
-    const profile = profiles[route.profile];
-    if (profile) return { name: route.profile, ...profile };
+    const profile = lookup(route.profile);
+    if (profile) return profile;
   }
   return null;
 }

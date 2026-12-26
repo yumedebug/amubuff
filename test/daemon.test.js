@@ -482,3 +482,84 @@ test('stale pidfile is removed by status/stop', withTmpDir(async (dir) => {
   const stopped = await stopDaemonProcess({ home, port });
   assert.equal(stopped.stopped, false);
 }));
+
+test('channel messages carry channel+sender to runTask for profile routing', withTmpDir(async (dir) => {
+  const metas = [];
+  const sent = [];
+  const channels = new Channels({
+    config: { telegram: { token: 'tok', allowFrom: [12345] } },
+    fetchImpl: async (url, options) => {
+      sent.push({ url, body: JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  const daemon = makeDaemon(dir, {
+    channels,
+    runTask: async (text, meta) => { metas.push(meta); return `echo: ${text}`; },
+  });
+  // Daemon wired channels.onMessage itself (no custom handler).
+  await channels.onMessage({ channel: 'telegram', sender: 12345, text: 'hi', chatId: 999, replyToken: 999 });
+  await waitFor(() => sent.length === 1, { label: 'telegram reply' });
+  assert.equal(metas.length, 1);
+  assert.equal(metas[0].channel, 'telegram');
+  assert.equal(metas[0].sender, 12345);
+  assert.equal(metas[0].source, 'channel:telegram');
+  assert.deepEqual(sent[0].body, { chat_id: 999, text: 'echo: hi' });
+}));
+
+test('queue persists channel+sender only, not injectable meta', withTmpDir((dir) => {
+  const file = path.join(dir, 'queue.json');
+  const queue = new TaskQueue({ file });
+  queue.add('hi', 'channel:telegram', {
+    channel: 'telegram', sender: '12345', profile: 'guest', autoApprove: true,
+  });
+  const reloaded = new TaskQueue({ file });
+  const task = reloaded.nextPending();
+  assert.equal(task.channel, 'telegram');
+  assert.equal(task.sender, '12345');
+  assert.equal(task.profile, undefined);
+  assert.equal(task.autoApprove, undefined);
+}));
+
+test('unauthenticated discord/slack webhooks fail closed behind gateway token', withTmpDir(async (dir) => {
+  const slackSecret = 'slack-signing-secret';
+  const channels = new Channels({
+    config: {
+      // Old custom-header secret: Discord cannot send it, so it must not
+      // bypass the gateway token.
+      discord: { webhookUrl: 'https://discord.example/hook', webhookSecret: 'shh' },
+      slack: { webhookUrl: 'https://slack.example/hook', signingSecret: slackSecret },
+    },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+  });
+  const daemon = makeDaemon(dir, {
+    channels,
+    config: { ...NO_TIMERS, gatewayToken: 'gateway-token' },
+  });
+  await withServer(daemon, async (base) => {
+    const discordRes = await fetch(`${base}/channels/discord`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-amubuff-webhook-secret': 'shh' },
+      body: JSON.stringify({ content: 'hi', user_id: 'u1' }),
+    });
+    assert.equal(discordRes.status, 401);
+
+    // Properly signed Slack url_verification passes the gate and gets the
+    // challenge body Slack expects, without the gateway token.
+    const payload = JSON.stringify({ type: 'url_verification', challenge: 'chal-9' });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const signature = 'v0=' + crypto.createHmac('sha256', slackSecret)
+      .update(`v0:${ts}:`).update(payload).digest('hex');
+    const slackRes = await fetch(`${base}/channels/slack`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-slack-request-timestamp': ts,
+        'x-slack-signature': signature,
+      },
+      body: payload,
+    });
+    assert.equal(slackRes.status, 200);
+    assert.deepEqual(await slackRes.json(), { challenge: 'chal-9' });
+  });
+}));

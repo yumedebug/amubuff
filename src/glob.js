@@ -149,6 +149,50 @@ function walkFiles(root, options = {}) {
   return { files: results, truncated };
 }
 
+// Secret-looking files must never be read or scanned, however they are
+// reached: by their own name, or through a symlink with an innocuous name
+// pointing at one. Shared by the read tool and every scanning tool
+// (grep / glob / repo_map / code_search) so they enforce the same rules.
+const SECRET_BASENAME_RE = /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\..*)?|\.netrc|\.npmrc|\.pypirc)$/i;
+const SECRET_DIR_RE = /(^|[\\/])(\.ssh|\.aws|\.gnupg)([\\/]|$)/;
+
+function isSecretPath(p) {
+  const base = path.basename(String(p || ''));
+  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') return false;
+  return SECRET_BASENAME_RE.test(base) || SECRET_DIR_RE.test(String(p || ''));
+}
+
+function isInsideDir(dir, abs) {
+  const rel = path.relative(dir, abs);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+/**
+ * Build a predicate deciding whether a scan candidate may be read/listed.
+ * Applies the read tool's rules to every candidate, symlink target
+ * included: secret-looking names are refused (lexical and real path),
+ * and the real path must stay inside the workspace root unless the user
+ * opted in with allowOutside. Dangling links are refused.
+ */
+function createScanFilter(root, options = {}) {
+  const rootAbs = path.resolve(String(root || '.'));
+  let realRoot = rootAbs;
+  try { realRoot = fs.realpathSync(rootAbs); } catch { /* keep lexical */ }
+  const allowOutside = Boolean(options.allowOutside);
+  return (abs) => {
+    if (isSecretPath(abs)) return false;
+    let real;
+    try {
+      real = fs.realpathSync(abs);
+    } catch {
+      return false;
+    }
+    if (isSecretPath(real)) return false;
+    if (!allowOutside && !isInsideDir(realRoot, real)) return false;
+    return true;
+  };
+}
+
 function formatBytes(n) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -161,5 +205,8 @@ module.exports = {
   walkFiles,
   isProbablyBinary,
   formatBytes,
+  isSecretPath,
+  isInsideDir,
+  createScanFilter,
   DEFAULT_IGNORED_DIRS,
 };

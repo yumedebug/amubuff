@@ -71,3 +71,27 @@ test('filterToolNames applies allowlist, denylist, and readOnly', () => {
   assert.deepEqual(filterToolNames(all, { tools: ['read'], denyTools: ['read'] }), []);
   assert.deepEqual(filterToolNames('nope', SAMPLE.profiles.guest), []);
 });
+
+test('resolveProfile does not resolve __proto__/constructor through the prototype', () => {
+  for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    assert.equal(resolveProfile(SAMPLE, { name }), null, name);
+  }
+  const routed = {
+    profiles: { guest: { readOnly: true } },
+    routes: [{ channel: 'telegram', sender: '1', profile: '__proto__' }],
+  };
+  assert.equal(resolveProfile(routed, { channel: 'telegram', sender: '1' }), null);
+  // A profile actually defined under that name still resolves.
+  const defined = JSON.parse('{"profiles":{"__proto__":{"readOnly":true}},"routes":[]}');
+  assert.equal(resolveProfile(defined, { name: '__proto__' }).readOnly, true);
+});
+
+test('resolveProfile routes require an actual channel and sender', () => {
+  const data = {
+    profiles: { guest: { readOnly: true } },
+    routes: [{ channel: 'telegram', sender: 'null', profile: 'guest' }],
+  };
+  assert.equal(resolveProfile(data, { channel: 'telegram', sender: null }), null);
+  assert.equal(resolveProfile(data, { channel: 'telegram' }), null);
+  assert.equal(resolveProfile(data, { sender: 'null' }), null);
+});

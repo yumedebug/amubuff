@@ -293,3 +293,145 @@ test('reply routes back to the originating channel', async () => {
   assert.match(calls[1].url, /\/reply$/);
   assert.equal((await ch.reply({ channel: 'unknown' }, 'ans')).ok, false);
 });
+
+function slackHeaders(rawBody, secret, ts = Math.floor(Date.now() / 1000)) {
+  const signature = 'v0=' + crypto.createHmac('sha256', secret)
+    .update(`v0:${ts}:`).update(rawBody).digest('hex');
+  return { 'x-slack-request-timestamp': String(ts), 'x-slack-signature': signature };
+}
+
+test('hasWebhookAuth only counts schemes the real service sends', () => {
+  const ch = new Channels({
+    config: {
+      telegram: { token: 't', webhookSecret: 's' },
+      discord: { webhookUrl: 'https://discord.example/hook', webhookSecret: 's' },
+      slack: { webhookUrl: 'https://slack.example/hook', webhookSecret: 's' },
+      line: { channelAccessToken: 'a', channelSecret: 's' },
+    },
+  });
+  assert.equal(ch.hasWebhookAuth('telegram'), true);
+  assert.equal(ch.hasWebhookAuth('line'), true);
+  // Discord/Slack cannot send a custom header: not authentication.
+  assert.equal(ch.hasWebhookAuth('discord'), false);
+  assert.equal(ch.hasWebhookAuth('slack'), false);
+  const real = new Channels({
+    config: {
+      discord: { publicKey: 'ab'.repeat(32) },
+      slack: { signingSecret: 's' },
+    },
+  });
+  assert.equal(real.hasWebhookAuth('discord'), true);
+  assert.equal(real.hasWebhookAuth('slack'), true);
+  assert.deepEqual(real.enabledChannels(), ['discord', 'slack']);
+});
+
+test('slack webhook verifies signing secret, challenge, events, dedupe', async () => {
+  const secret = 'slack-signing-secret';
+  const received = [];
+  const ch = new Channels({
+    config: { slack: { webhookUrl: 'https://slack.example/hook', signingSecret: secret } },
+    onMessage: async (m) => received.push(m),
+  });
+
+  const challenge = JSON.stringify({ type: 'url_verification', challenge: 'chal-1' });
+  assert.deepEqual(
+    await ch.handleWebhook('slack', { headers: slackHeaders(challenge, secret), rawBody: challenge }),
+    { ok: true, handled: 0, response: { challenge: 'chal-1' } }
+  );
+  assert.equal(
+    (await ch.handleWebhook('slack', { headers: slackHeaders(challenge, 'wrong'), rawBody: challenge })).ok,
+    false
+  );
+  const staleTs = Math.floor(Date.now() / 1000) - 3600;
+  assert.equal(
+    (await ch.handleWebhook('slack', { headers: slackHeaders(challenge, secret, staleTs), rawBody: challenge })).ok,
+    false,
+    'stale timestamp rejected'
+  );
+
+  const event = JSON.stringify({
+    type: 'event_callback',
+    event_id: 'Ev1',
+    event: { type: 'app_mention', user: 'U42', text: '<@UBOT> fix the bug' },
+  });
+  const headers = slackHeaders(event, secret);
+  assert.deepEqual(await ch.handleWebhook('slack', { headers, rawBody: event }), { ok: true, handled: 1 });
+  assert.deepEqual(received, [{ channel: 'slack', sender: 'U42', text: 'fix the bug', replyToken: null }]);
+  // Slack retry of the same event must not run the agent again.
+  assert.deepEqual(await ch.handleWebhook('slack', { headers, rawBody: event }), { ok: true, handled: 0 });
+  assert.equal(received.length, 1);
+
+  const botEvent = JSON.stringify({
+    type: 'event_callback',
+    event_id: 'Ev2',
+    event: { type: 'message', subtype: 'bot_message', bot_id: 'B1', user: 'Ubot', text: 'echo' },
+  });
+  assert.deepEqual(
+    await ch.handleWebhook('slack', { headers: slackHeaders(botEvent, secret), rawBody: botEvent }),
+    { ok: true, handled: 0 }
+  );
+  assert.equal(received.length, 1);
+});
+
+test('discord webhook verifies Ed25519, ping, command, dedupe, followup reply', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const rawPub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+  const received = [];
+  const { calls, fetchImpl } = fakeFetch({ json: { ok: true } });
+  const ch = new Channels({
+    config: { discord: { publicKey: rawPub } },
+    onMessage: async (m) => received.push(m),
+    fetchImpl,
+  });
+  const sign = (rawBody, ts = '1700000000') => ({
+    'x-signature-timestamp': ts,
+    'x-signature-ed25519': crypto.sign(
+      null, Buffer.concat([Buffer.from(ts), Buffer.from(rawBody)]), privateKey
+    ).toString('hex'),
+  });
+
+  const ping = JSON.stringify({ type: 1 });
+  assert.deepEqual(
+    await ch.handleWebhook('discord', { headers: sign(ping), rawBody: ping }),
+    { ok: true, handled: 0, response: { type: 1 } }
+  );
+  assert.equal(
+    (await ch.handleWebhook('discord', { headers: sign(ping + 'x'), rawBody: ping })).ok,
+    false,
+    'signature over a different body rejected'
+  );
+  assert.equal(
+    (await ch.handleWebhook('discord', { headers: {}, rawBody: ping })).ok,
+    false,
+    'unsigned request rejected when a public key is configured'
+  );
+
+  const command = JSON.stringify({
+    id: 'interaction-1',
+    type: 2,
+    application_id: 'app-1',
+    token: 'interaction-token',
+    member: { user: { id: 'user-9' } },
+    data: { name: 'amubuff', options: [{ name: 'text', type: 3, value: 'run the tests' }] },
+  });
+  assert.deepEqual(
+    await ch.handleWebhook('discord', { headers: sign(command), rawBody: command }),
+    { ok: true, handled: 1, response: { type: 5 } }
+  );
+  assert.equal(received.length, 1);
+  assert.equal(received[0].channel, 'discord');
+  assert.equal(received[0].sender, 'user-9');
+  assert.equal(received[0].text, 'run the tests');
+
+  // Replay of the same interaction id is acked but not re-run.
+  assert.deepEqual(
+    await ch.handleWebhook('discord', { headers: sign(command), rawBody: command }),
+    { ok: true, handled: 0, response: { type: 5 } }
+  );
+  assert.equal(received.length, 1);
+
+  await ch.reply(received[0], 'done');
+  assert.equal(calls[0].url, 'https://discord.com/api/v10/webhooks/app-1/interaction-token/messages/@original');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.deepEqual(calls[0].body, { content: 'done' });
+});
