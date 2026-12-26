@@ -563,3 +563,59 @@ test('unauthenticated discord/slack webhooks fail closed behind gateway token', 
     assert.deepEqual(await slackRes.json(), { challenge: 'chal-9' });
   });
 }));
+
+test('reply destination persists across restart and is delivered once', withTmpDir(async (dir) => {
+  const home = path.join(dir, 'home');
+  const sent = [];
+  const makeChannels = () => new Channels({
+    config: { telegram: { token: 'tok' } },
+    fetchImpl: async (url, options) => {
+      sent.push({ url, body: JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  // First "run": task is queued with a reply destination, then the
+  // daemon dies before processing (no in-memory callback survives).
+  const queue = new TaskQueue({ file: daemonPaths(home).queueFile });
+  const task = queue.add('hi', 'channel:telegram', {
+    channel: 'telegram', sender: 12345,
+    reply: { channel: 'telegram', sender: 12345, chatId: 999, replyToken: 999 },
+    profile: 'guest', autoApprove: true,
+  });
+  const stored = new TaskQueue({ file: daemonPaths(home).queueFile }).get(task.id);
+  assert.equal(stored.replyPending, true);
+  assert.equal(stored.reply.chatId, 999);
+  assert.equal(stored.profile, undefined, 'injectable meta still dropped');
+  assert.equal(stored.autoApprove, undefined);
+
+  // Second run: a fresh Daemon processes the queue and replies.
+  const daemon = makeDaemon(dir, {
+    home, channels: makeChannels(),
+    runTask: async () => 'echo: hi',
+  });
+  await daemon.processQueue();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].body, { chat_id: 999, text: 'echo: hi' });
+  const after = new TaskQueue({ file: daemonPaths(home).queueFile }).get(task.id);
+  assert.equal(after.status, 'done');
+  assert.equal(after.replyPending, false);
+  assert.equal(after.reply, undefined, 'reply token cleared after delivery');
+
+  // Task that finished before the crash with the reply still pending:
+  // delivered on the next processQueue without re-running the task.
+  const queue2 = new TaskQueue({ file: daemonPaths(home).queueFile });
+  const task2 = queue2.add('again', 'channel:telegram', {
+    channel: 'telegram', sender: 12345,
+    reply: { channel: 'telegram', sender: 12345, chatId: 999, replyToken: 999 },
+  });
+  queue2.markDone(task2.id, 'stored result');
+  let ran = 0;
+  const daemon2 = makeDaemon(dir, {
+    home, channels: makeChannels(),
+    runTask: async () => { ran++; return 'should not run'; },
+  });
+  await daemon2.processQueue();
+  assert.equal(ran, 0);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].body, { chat_id: 999, text: 'stored result' });
+}));

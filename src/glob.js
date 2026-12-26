@@ -153,12 +153,21 @@ function walkFiles(root, options = {}) {
 // reached: by their own name, or through a symlink with an innocuous name
 // pointing at one. Shared by the read tool and every scanning tool
 // (grep / glob / repo_map / code_search) so they enforce the same rules.
-const SECRET_BASENAME_RE = /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\..*)?|\.netrc|\.npmrc|\.pypirc)$/i;
-const SECRET_DIR_RE = /(^|[\\/])(\.ssh|\.aws|\.gnupg)([\\/]|$)/;
+const SECRET_BASENAME_RE = new RegExp('^(' + [
+  '\\.env(\\..*)?', '.*\\.env', '\\.envrc',
+  '.*\\.(pem|key|p12|pfx|keystore|jks|ppk|kdbx|keytab|tfstate(\\..*)?)',
+  'id_(rsa|dsa|ecdsa|ed25519|ecdsa_sk|ed25519_sk)(\\.pub)?',
+  'credentials(\\..*)?', '.*credentials.*\\.(json|ya?ml|toml|ini|cfg|conf|txt|env)', '\\.git-credentials', '\\.vault-token',
+  '\\.netrc', '\\.npmrc', '\\.pypirc', '\\.terraformrc', '\\.boto', '\\.s3cfg',
+  'auth\\.json', 'service[-_]account.*\\.json', '.*[-_]service[-_]account.*\\.json',
+  '\\.docker\\.json', 'kubeconfig', '.*\\.kubeconfig',
+].join('|') + ')$', 'i');
+const SECRET_DIR_RE = /(^|[\\/])(\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.docker)([\\/]|$)|(^|[\\/])\.config[\\/]gcloud([\\/]|$)/;
 
 function isSecretPath(p) {
   const base = path.basename(String(p || ''));
-  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') return false;
+  if (/(^|[._-])(example|sample|template|dist)([._-]|$)/i.test(base)
+      && /(^|\.)env(\.|$)/i.test(base)) return false;
   return SECRET_BASENAME_RE.test(base) || SECRET_DIR_RE.test(String(p || ''));
 }
 

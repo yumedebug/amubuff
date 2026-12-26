@@ -140,7 +140,7 @@ class App {
     this._profileError = '';
     try {
       const { loadProfiles, resolveProfile } = require('./profiles');
-      const data = loadProfiles(this.config.cwd);
+      const data = loadProfiles(this.config.cwd, { trustWorkspace: this.config.trustWorkspace });
       if (this.config.profileName) {
         profile = resolveProfile(data, { name: this.config.profileName });
         if (!profile) {
@@ -1021,7 +1021,7 @@ class App {
 
   _cmdProfile(args) {
     const { loadProfiles, resolveProfile } = require('./profiles');
-    const data = loadProfiles(this.config.cwd);
+    const data = loadProfiles(this.config.cwd, { trustWorkspace: this.config.trustWorkspace });
     const name = (args || '').trim();
     if (!name) {
       const names = Object.keys(data.profiles || {});

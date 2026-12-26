@@ -483,7 +483,7 @@ Ed25519署名を検証（PING応答・deferred ack付き。スラッシュコマ
 （`.amubuff/channels.json` の `telegram.webhookSecret`）。
 Discord/Slackの旧 `webhookSecret`（カスタムヘッダ）は実サービスが送れないため認証として扱いません。
 署名用の設定がないチャネルへの受信は、ゲートウェイ（`AMUBUFF_GATEWAY_TOKEN` / localhost判定）を
-通らない限り拒否されます（fail-closed）。実サービスとの接続は未検証です（コードとフェイクでのテストまで）。
+通らない限り拒否されます（fail-closed）。Discord / Slack の署名は5分以内のタイムスタンプのみ有効で、受信済みIDはデーモンホームに永続化されるため、再起動後の再送でも二重実行されません。返信先もキューに永続化され、再起動をまたいでも回答が返ります。実サービスとの接続は未検証です（コードとフェイクでのテストまで）。
 
 ### 永続メモリとスキル
 
@@ -511,7 +511,7 @@ Discord/Slackの旧 `webhookSecret`（カスタムヘッダ）は実サービス
 ```
 
 `amubuff --profile guest`、TUIでは `/profile guest` で切替。デーモン経由のメッセージは
-チャネル＋送信者IDで自動ルーティングされます。`tools` で許可リスト、`readOnly` で書き込み系を全て禁止できます。`readOnly` で使えるのは `read`、`grep`、`glob`、`repo_map`、`code_search`、`memory_search`、`skill_list`、`skill_load`、`web_search`、`todoread`、`view_image` の11ツールだけで、`web_fetch`・browser系・MCP・プラグイン・書き込み系は使えません。
+チャネル＋送信者IDで自動ルーティングされます。`routes` の形式不正や存在しないプロファイルへのルーティングは fail-closed（読み込みエラー／全ツール無効）になります。未信頼ワークスペースでは制限系（`readOnly` / `tools` / `denyTools`）のみ有効で、`autoApprove` と `workspace` は `--trust-workspace` 時のみ有効です。`tools` で許可リスト、`readOnly` で書き込み系を全て禁止できます。`readOnly` で使えるのは `read`、`grep`、`glob`、`repo_map`、`code_search`、`memory_search`、`skill_list`、`skill_load`、`web_search`、`todoread`、`view_image` の11ツールだけで、`web_fetch`・browser系・MCP・プラグイン・書き込み系は使えません。
 
 ### リポジトリマップ / BM25検索 / 自己検証 / プランモード
 

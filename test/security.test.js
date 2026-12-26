@@ -224,3 +224,74 @@ test('scan tools enforce boundary and secret rules on symlink targets', withTmpD
     fs.rmSync(outside, { recursive: true, force: true });
   }
 }));
+
+test('secret enumeration covers common credential files; examples stay readable', withTmpDir(async (dir) => {
+  const { isSecretPath } = require('../src/glob');
+  for (const p of ['.envrc', 'prod.env', 'auth.json', 'service-account-prod.json',
+    'app.tfstate', 'key.jks', 'key.ppk', 'vault.kdbx', '.git-credentials',
+    '.vault-token', 'kubeconfig', '.kube/config', '.docker/config.json',
+    '.azure/accessTokens.json', 'x/.config/gcloud/application_default_credentials.json',
+    'id_ed25519_sk']) {
+    assert.equal(isSecretPath(p), true, p);
+  }
+  for (const p of ['.env.example', 'example.env', 'app.js', 'README.md']) {
+    assert.equal(isSecretPath(p), false, p);
+  }
+  writeFile(dir, '.envrc', 'export KEY=shh\n');
+  await assert.rejects(
+    () => BUILTIN_DESCRIPTORS.read.execute({ path: '.envrc' }, ctxFor(dir)), /secret/);
+}));
+
+test('write/edit refuse secret files and dangling-symlink escapes', withTmpDir(async (dir) => {
+  const os = require('os');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'amubuff-out-'));
+  try {
+    const ctx = ctxFor(dir);
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.write.execute({ path: '.env', content: 'X=1\n' }, ctx), /secret/);
+    assert.equal(fs.existsSync(path.join(dir, '.env')), false);
+    writeFile(dir, '.envrc', 'export A=1\n');
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.edit.execute(
+        { path: '.envrc', old_string: 'A=1', new_string: 'A=2' }, ctx), /secret/);
+
+    // Dangling symlink to outside: write must not create the target.
+    fs.symlinkSync(path.join(outside, 'created.txt'), path.join(dir, 'escape.txt'));
+    assert.throws(() => resolveToolPath(dir, 'escape.txt'), /symlink/);
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.write.execute({ path: 'escape.txt', content: 'x' }, ctx),
+      /symlink/);
+    assert.equal(fs.existsSync(path.join(outside, 'created.txt')), false);
+
+    // Dangling symlink to a secret name inside the workspace.
+    fs.symlinkSync(path.join(dir, '.env'), path.join(dir, 'innocent.txt'));
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.write.execute({ path: 'innocent.txt', content: 'X=1\n' }, ctx),
+      /secret/);
+    assert.equal(fs.existsSync(path.join(dir, '.env')), false);
+
+    // Dangling symlink staying inside the workspace still works.
+    fs.symlinkSync(path.join(dir, 'real.txt'), path.join(dir, 'alias.txt'));
+    await BUILTIN_DESCRIPTORS.write.execute({ path: 'alias.txt', content: 'hello\n' }, ctx);
+    assert.equal(fs.readFileSync(path.join(dir, 'real.txt'), 'utf8'), 'hello\n');
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}));
+
+test('dangling symlink chain to outside is rejected', withTmpDir(async (dir) => {
+  const os = require('os');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'amubuff-out-'));
+  try {
+    // a -> b (inside, dangling), b -> outside/new.txt (dangling)
+    fs.symlinkSync(path.join(outside, 'new.txt'), path.join(dir, 'b.txt'));
+    fs.symlinkSync(path.join(dir, 'b.txt'), path.join(dir, 'a.txt'));
+    assert.throws(() => resolveToolPath(dir, 'a.txt'), /symlink/);
+    await assert.rejects(
+      () => BUILTIN_DESCRIPTORS.write.execute({ path: 'a.txt', content: 'x' }, ctxFor(dir)),
+      /symlink/);
+    assert.equal(fs.existsSync(path.join(outside, 'new.txt')), false);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}));

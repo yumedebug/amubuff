@@ -17,13 +17,31 @@ const path = require('path');
  * but is not valid JSON throws, so a typo cannot silently drop a
  * restrictive profile.
  */
-function loadProfiles(cwd) {
+function loadProfiles(cwd, options = {}) {
+  const trusted = Boolean(options && options.trustWorkspace);
   const file = path.join(cwd, '.amubuff', 'profiles.json');
   let raw;
   try {
+    // Trust boundary: profiles.json lives in the workspace, which may be
+    // an untrusted repo. A symlinked profiles file (or .amubuff dir)
+    // could pull in a file from outside the workspace, so refuse it
+    // unless the workspace is trusted. Missing file is fine.
+    if (!trusted) {
+      for (const p of [path.join(cwd, '.amubuff'), file]) {
+        try {
+          if (fs.lstatSync(p).isSymbolicLink()) {
+            throw new Error(`Invalid profiles file ${file}: symlinked profiles are not read from an untrusted workspace`);
+          }
+        } catch (err) {
+          if (err && err.code === 'ENOENT') return { profiles: {}, routes: [] };
+          throw err;
+        }
+      }
+    }
     raw = fs.readFileSync(file, 'utf8');
-  } catch {
-    return { profiles: {}, routes: [] };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { profiles: {}, routes: [] };
+    throw err;
   }
   let parsed;
   try {
@@ -58,8 +76,42 @@ function loadProfiles(cwd) {
         throw new Error(`Invalid profiles file ${file}: profile "${name}".${key} must be a boolean`);
       }
     }
+    for (const key of ['model', 'workspace']) {
+      if (profile[key] !== undefined && typeof profile[key] !== 'string') {
+        throw new Error(`Invalid profiles file ${file}: profile "${name}".${key} must be a string`);
+      }
+    }
+    if (!trusted) {
+      // An untrusted repo must not grant itself privileges: restrictive
+      // fields (readOnly/tools/denyTools, routes to them) are honoured,
+      // but autoApprove (skip permission prompts) and workspace (move
+      // the agent root outside this repo) require --trust-workspace.
+      delete profile.autoApprove;
+      delete profile.workspace;
+    }
   }
-  const routes = (data.routes || []).filter((route) => route && typeof route === 'object');
+  // Routes fail closed: a malformed route entry must not be silently
+  // dropped, or the sender it was meant to restrict falls back to
+  // unrestricted access.
+  const routes = data.routes || [];
+  for (const [i, route] of routes.entries()) {
+    if (!route || typeof route !== 'object' || Array.isArray(route)) {
+      throw new Error(`Invalid profiles file ${file}: routes[${i}] must be an object`);
+    }
+    if (typeof route.channel !== 'string' || !route.channel) {
+      throw new Error(`Invalid profiles file ${file}: routes[${i}].channel must be a non-empty string`);
+    }
+    if ((typeof route.sender !== 'string' && typeof route.sender !== 'number')
+        || String(route.sender) === '') {
+      throw new Error(`Invalid profiles file ${file}: routes[${i}].sender must be a non-empty string or number`);
+    }
+    if (typeof route.profile !== 'string' || !route.profile) {
+      throw new Error(`Invalid profiles file ${file}: routes[${i}].profile must be a non-empty string`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(profiles, route.profile)) {
+      throw new Error(`Invalid profiles file ${file}: routes[${i}] references unknown profile "${route.profile}"`);
+    }
+  }
   return { profiles, routes };
 }
 
@@ -95,11 +147,16 @@ function resolveProfile(data, options = {}) {
   }
 
   for (const route of routes) {
+    if (!route || typeof route !== 'object') continue;
     if (route.channel === undefined || route.sender === undefined) continue;
     if (String(route.channel) !== String(channel)) continue;
     if (String(route.sender) !== String(sender)) continue;
     const profile = lookup(route.profile);
     if (profile) return profile;
+    // Fail closed: this sender was routed to a profile that does not
+    // exist (typo, deleted profile). Returning null here would grant
+    // unrestricted access; deny all tools instead.
+    return { name: String(route.profile), tools: ['__no_tools__'] };
   }
   return null;
 }

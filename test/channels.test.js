@@ -383,7 +383,7 @@ test('discord webhook verifies Ed25519, ping, command, dedupe, followup reply', 
     onMessage: async (m) => received.push(m),
     fetchImpl,
   });
-  const sign = (rawBody, ts = '1700000000') => ({
+  const sign = (rawBody, ts = String(Math.floor(Date.now() / 1000))) => ({
     'x-signature-timestamp': ts,
     'x-signature-ed25519': crypto.sign(
       null, Buffer.concat([Buffer.from(ts), Buffer.from(rawBody)]), privateKey
@@ -434,4 +434,55 @@ test('discord webhook verifies Ed25519, ping, command, dedupe, followup reply', 
   assert.equal(calls[0].url, 'https://discord.com/api/v10/webhooks/app-1/interaction-token/messages/@original');
   assert.equal(calls[0].options.method, 'PATCH');
   assert.deepEqual(calls[0].body, { content: 'done' });
+});
+
+test('discord stale signature rejected; dedupe survives restart via dedupeFile', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amubuff-dedupe-'));
+  try {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const rawPub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+    const sign = (rawBody, ts = String(Math.floor(Date.now() / 1000))) => ({
+      'x-signature-timestamp': ts,
+      'x-signature-ed25519': crypto.sign(
+        null, Buffer.concat([Buffer.from(ts), Buffer.from(rawBody)]), privateKey
+      ).toString('hex'),
+    });
+    const command = JSON.stringify({
+      id: 'interaction-restart-1', type: 2, application_id: 'app-1', token: 'tok',
+      member: { user: { id: 'user-9' } },
+      data: { name: 'amubuff', options: [{ name: 'text', type: 3, value: 'hi' }] },
+    });
+    // Correctly signed but an hour old: replay window closed.
+    const staleTs = String(Math.floor(Date.now() / 1000) - 3600);
+    const received1 = [];
+    const ch1 = new Channels({
+      config: { discord: { publicKey: rawPub } },
+      onMessage: async (m) => received1.push(m),
+      dedupeFile: path.join(dir, 'seen.json'),
+    });
+    assert.equal((await ch1.handleWebhook('discord', { headers: sign(command, staleTs), rawBody: command })).ok, false);
+    assert.equal(received1.length, 0);
+    assert.deepEqual(
+      await ch1.handleWebhook('discord', { headers: sign(command), rawBody: command }),
+      { ok: true, handled: 1, response: { type: 5 } }
+    );
+    // Simulated restart: a fresh instance with the same dedupe file
+    // must ack the retry without running the agent again.
+    const received2 = [];
+    const ch2 = new Channels({
+      config: { discord: { publicKey: rawPub } },
+      onMessage: async (m) => received2.push(m),
+      dedupeFile: path.join(dir, 'seen.json'),
+    });
+    assert.deepEqual(
+      await ch2.handleWebhook('discord', { headers: sign(command), rawBody: command }),
+      { ok: true, handled: 0, response: { type: 5 } }
+    );
+    assert.equal(received2.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

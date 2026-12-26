@@ -197,6 +197,7 @@ function daemonPaths(home) {
     pidFile: path.join(dir, 'daemon.pid'),
     logFile: path.join(dir, 'daemon.log'),
     queueFile: path.join(dir, 'queue.json'),
+    webhookSeenFile: path.join(dir, 'webhook-seen.json'),
     cronFile: path.join(dir, 'cron.json'),
     inboxDir: path.join(dir, 'inbox'),
     heartbeatFile: path.join(workspaceDir, 'HEARTBEAT.md'),
@@ -230,7 +231,8 @@ class TaskQueue {
   _save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({ tasks: this.tasks }, null, 2), 'utf8');
+    // Queue may hold channel reply tokens: owner-only permissions.
+    fs.writeFileSync(tmp, JSON.stringify({ tasks: this.tasks }, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, this.file);
   }
 
@@ -250,6 +252,21 @@ class TaskQueue {
     if (meta && typeof meta.channel === 'string' && meta.channel) task.channel = meta.channel;
     if (meta && (typeof meta.sender === 'string' || typeof meta.sender === 'number')) {
       task.sender = meta.sender;
+    }
+    // Reply destination, persisted with the task so the answer still
+    // reaches the originating channel if the daemon restarts before (or
+    // while) the task runs. Only these fixed fields are taken, with
+    // scalar values only, so a sender cannot inject arbitrary meta.
+    if (meta && meta.reply && typeof meta.reply === 'object' && !Array.isArray(meta.reply)) {
+      const reply = {};
+      for (const key of ['channel', 'sender', 'chatId', 'replyToken', 'interactionToken', 'applicationId']) {
+        const v = meta.reply[key];
+        if (typeof v === 'string' || typeof v === 'number') reply[key] = v;
+      }
+      if (typeof reply.channel === 'string' && reply.channel) {
+        task.reply = reply;
+        task.replyPending = true;
+      }
     }
     this.tasks.push(task);
     this._save();
@@ -296,6 +313,16 @@ class TaskQueue {
       error: error && error.message ? error.message : String(error ?? 'unknown error'),
       finishedAt: new Date().toISOString(),
     });
+  }
+
+  clearReply(id) {
+    const task = this.tasks.find((t) => t.id === id);
+    if (!task || !task.replyPending) return null;
+    delete task.reply;
+    task.replyPending = false;
+    task.updatedAt = new Date().toISOString();
+    this._save();
+    return { ...task };
   }
 
   counts() {
@@ -443,6 +470,12 @@ class Daemon {
     // inbound channel messages into the queue and reply on the same channel.
     if (this.channels && typeof this.channels.onMessage !== 'function') {
       this.channels.onMessage = (message) => this.handleChannelMessage(message);
+    }
+    // Persist webhook dedupe ids in the daemon home so a Discord/Slack
+    // retry after a restart is not executed a second time.
+    if (this.channels && typeof this.channels.setDedupeFile === 'function'
+        && !this.channels.dedupeFile) {
+      this.channels.setDedupeFile(this.paths.webhookSeenFile);
     }
   }
 
@@ -616,6 +649,17 @@ class Daemon {
   processQueue() {
     if (this._processing) return this._processing;
     this._processing = (async () => {
+      // Replies left pending by a previous run (task finished, daemon
+      // died before/while replying) go out before new work.
+      for (const task of this.queue.list()) {
+        if (task.replyPending && (task.status === 'done' || task.status === 'failed')) {
+          await this._deliverReply(
+            task.id,
+            task.status === 'done' ? (task.result || '') : null,
+            task.status === 'failed' ? new Error(task.error || 'unknown error') : null,
+          );
+        }
+      }
       for (;;) {
         const task = this.queue.nextPending();
         if (!task) break;
@@ -646,13 +690,28 @@ class Daemon {
 
   async _deliverReply(taskId, result, error) {
     const callback = this._replyCallbacks.get(taskId);
-    if (!callback) return;
     this._replyCallbacks.delete(taskId);
     try {
-      await callback(result, error);
+      if (callback) {
+        const sent = await callback(result, error);
+        if (sent && sent.ok === false) throw new Error(sent.error || 'reply failed');
+      } else {
+        // No in-memory callback (daemon restarted): use the persisted
+        // reply destination from the queue file.
+        const task = this.queue.get(taskId);
+        if (!task || !task.replyPending || !task.reply) return;
+        if (!this.channels || typeof this.channels.reply !== 'function') return;
+        const text = error
+          ? `エラー: ${error && error.message ? error.message : error}`
+          : (result || '(no response)');
+        const sent = await this.channels.reply(task.reply, text);
+        if (sent && sent.ok === false) throw new Error(sent.error || 'reply failed');
+      }
     } catch (err) {
       this.log(`[daemon] reply failed: ${err && err.message ? err.message : err}`);
+      return; // keep replyPending so a later run can retry delivery
     }
+    this.queue.clearReply(taskId);
   }
 
   // Inbound chat-channel message: queue it, then answer on the same channel.
@@ -663,8 +722,19 @@ class Daemon {
       const text = error
         ? `エラー: ${error && error.message ? error.message : error}`
         : (result || '(no response)');
-      await this.channels.reply(message, text);
-    }, { channel: message.channel, sender: message.sender });
+      return this.channels.reply(message, text);
+    }, {
+      channel: message.channel,
+      sender: message.sender,
+      reply: {
+        channel: message.channel,
+        sender: message.sender,
+        chatId: message.chatId,
+        replyToken: message.replyToken,
+        interactionToken: message.interactionToken,
+        applicationId: message.applicationId,
+      },
+    });
     return { ok: true };
   }
 

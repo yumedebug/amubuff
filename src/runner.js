@@ -20,7 +20,7 @@ function createTaskRunner({ config, log = () => {} } = {}) {
   let profilesData = { profiles: {}, routes: [] };
   let profilesError = null;
   try {
-    profilesData = require('./profiles').loadProfiles(config.cwd);
+    profilesData = require('./profiles').loadProfiles(config.cwd, { trustWorkspace: config.trustWorkspace });
   } catch (err) {
     profilesError = err; // fail-closed in runTask
   }

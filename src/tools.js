@@ -42,6 +42,37 @@ function resolveToolPath(cwd, p, options = {}) {
   if (!isInsideDir(root, abs)) {
     throw new Error(`Path is outside the workspace: ${p.trim()} (set AMUBUFF_ALLOW_OUTSIDE_WORKSPACE=1 to allow)`);
   }
+  // Dangling-symlink check: realpath fails on a link whose target does
+  // not exist yet, so the ancestor walk below would wave it through and
+  // a later write would create the target outside the workspace. Walk
+  // every component with lstat; any symlink component (dangling or not)
+  // must resolve, lexically, to a target inside the workspace.
+  {
+    let realRoot = root;
+    try { realRoot = fs.realpathSync(root); } catch { /* keep lexical */ }
+    const relParts = path.relative(root, abs).split(path.sep).filter(Boolean);
+    let cur = root;
+    for (const part of relParts) {
+      cur = path.join(cur, part);
+      // Follow the whole symlink chain at this component: a link to an
+      // in-workspace link that itself points outside (dangling or not)
+      // must not slip through.
+      for (let depth = 0; depth < 40; depth++) {
+        let st;
+        try { st = fs.lstatSync(cur); } catch { break; } // rest does not exist yet
+        if (!st.isSymbolicLink()) break;
+        let target;
+        try { target = fs.readlinkSync(cur); } catch { break; }
+        const targetAbs = path.resolve(path.dirname(cur), target);
+        // Compare against both the lexical and real workspace root: the
+        // target may be spelled through either.
+        if (!isInsideDir(root, targetAbs) && !isInsideDir(realRoot, targetAbs)) {
+          throw new Error(`Path escapes the workspace through a symlink: ${p.trim()}`);
+        }
+        cur = targetAbs;
+      }
+    }
+  }
   // Symlink check on the deepest existing ancestor.
   let probe = abs;
   while (true) {
@@ -69,6 +100,19 @@ function pathOptions(ctx) {
 
 function assertNotSecret(abs, rel) {
   if (isSecretPath(abs)) throw new Error(`Refusing to read a secret-looking file: ${rel}`);
+  // A dangling symlink has no realpath; check its lexical target so a
+  // write through it cannot create e.g. .env under an innocuous name.
+  try {
+    let cur = abs;
+    for (let depth = 0; depth < 40 && fs.lstatSync(cur).isSymbolicLink(); depth++) {
+      cur = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+      if (isSecretPath(cur)) {
+        throw new Error(`Refusing to read a secret-looking file: ${rel}`);
+      }
+    }
+  } catch (err) {
+    if (err && /secret-looking/.test(err.message)) throw err;
+  }
   // A symlink with an innocuous name must not smuggle in a secret file:
   // check the real target too, not just the lexical path.
   try {
@@ -148,6 +192,7 @@ function normalizeEditArgs(raw) {
 function computeEdit(cwd, rawArgs, options) {
   const args = normalizeEditArgs(rawArgs);
   const abs = resolveToolPath(cwd, requireString(args, 'path'), options);
+  assertNotSecret(abs, toDisplayPath(cwd, abs));
   const oldString = requireString(args, 'old_string');
   const newString = requireString(args, 'new_string', { allowEmpty: true });
   const replaceAll = args.replace_all === true || args.replace_all === 'true';
@@ -440,6 +485,7 @@ function buildBuiltinDescriptors() {
       const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
       const content = requireString(args, 'content', { allowEmpty: true });
       const rel = toDisplayPath(ctx.cwd, abs);
+      assertNotSecret(abs, rel);
       let old = null;
       try {
         const st = fs.statSync(abs);
@@ -467,6 +513,7 @@ function buildBuiltinDescriptors() {
       const abs = resolveToolPath(ctx.cwd, requireString(args, 'path'), pathOptions(ctx));
       const content = requireString(args, 'content', { allowEmpty: true });
       const rel = toDisplayPath(ctx.cwd, abs);
+      assertNotSecret(abs, rel);
       try {
         const st = fs.statSync(abs);
         if (st.isDirectory()) throw new Error(`${rel} is a directory`);

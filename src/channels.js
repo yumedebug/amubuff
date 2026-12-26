@@ -28,6 +28,8 @@
 // against the live services; behaviour is covered by fake-fetch unit tests.
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const LINE_API_BASE = 'https://api.line.me/v2/bot/message';
@@ -73,8 +75,13 @@ function verifySlackSignature(rawBody, timestamp, signature, signingSecret, nowS
 // Verify a Discord interaction signature: Ed25519 over
 // "{x-signature-timestamp}{rawBody}", signed with the application's
 // private key; publicKey is the hex public key from the developer portal.
-function verifyDiscordSignature(rawBody, timestamp, signature, publicKey) {
+function verifyDiscordSignature(rawBody, timestamp, signature, publicKey, nowSec = Math.floor(Date.now() / 1000)) {
   if (!publicKey || !signature || !timestamp) return false;
+  // Freshness: a captured signed interaction must not be replayable
+  // indefinitely. Same five-minute window as Slack. Discord timestamps
+  // are unix seconds (possibly fractional); reject anything else.
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) return false;
   const pubHex = String(publicKey).trim();
   const sigHex = String(signature).trim();
   if (!/^[0-9a-fA-F]{64}$/.test(pubHex) || !/^[0-9a-fA-F]{128}$/.test(sigHex)) return false;
@@ -146,13 +153,63 @@ function extractDiscordText(body) {
 }
 
 class Channels {
-  constructor({ config = {}, onMessage = null, fetchImpl = fetch, log = null } = {}) {
+  constructor({ config = {}, onMessage = null, fetchImpl = fetch, log = null, dedupeFile = null } = {}) {
     this.config = config || {};
     this.onMessage = onMessage;
     this.fetchImpl = fetchImpl;
     this.log = typeof log === 'function' ? log : () => {};
     this._polling = null; // { stopped, controller, promise, offset }
-    this._seenWebhookIds = new Set(); // Slack event_id / Discord interaction id dedupe
+    // Slack event_id / Discord interaction id dedupe. Persisted when a
+    // dedupeFile is configured so a service retry/replay after a daemon
+    // restart does not run the agent a second time.
+    this._seenWebhookIds = new Map(); // id -> first-seen epoch ms
+    this.dedupeFile = null;
+    if (dedupeFile) this.setDedupeFile(dedupeFile);
+  }
+
+  setDedupeFile(file) {
+    this.dedupeFile = file ? String(file) : null;
+    if (!this.dedupeFile) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.dedupeFile, 'utf8'));
+      const entries = Array.isArray(parsed) ? parsed : parsed.seen;
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string') {
+            this._seenWebhookIds.set(entry[0], Number(entry[1]) || Date.now());
+          } else if (typeof entry === 'string') {
+            this._seenWebhookIds.set(entry, Date.now());
+          }
+        }
+      }
+      this._pruneSeen();
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        this.log(`[channels] webhook dedupe file unreadable, starting empty: ${err.message}`);
+      }
+    }
+  }
+
+  _pruneSeen() {
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const [id, at] of this._seenWebhookIds) {
+      if (!(at >= cutoff)) this._seenWebhookIds.delete(id);
+    }
+    while (this._seenWebhookIds.size > 1000) {
+      this._seenWebhookIds.delete(this._seenWebhookIds.keys().next().value);
+    }
+  }
+
+  _persistSeen() {
+    if (!this.dedupeFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.dedupeFile), { recursive: true });
+      const tmp = `${this.dedupeFile}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify({ seen: [...this._seenWebhookIds] }), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, this.dedupeFile);
+    } catch (err) {
+      this.log(`[channels] webhook dedupe persist failed: ${err && err.message ? err.message : err}`);
+    }
   }
 
   // --- configuration -------------------------------------------------------
@@ -231,11 +288,13 @@ class Channels {
   _seenOnce(key) {
     if (!key) return false;
     const id = String(key);
+    this._pruneSeen();
     if (this._seenWebhookIds.has(id)) return true;
-    this._seenWebhookIds.add(id);
-    if (this._seenWebhookIds.size > 1000) {
-      this._seenWebhookIds.delete(this._seenWebhookIds.values().next().value);
-    }
+    this._seenWebhookIds.set(id, Date.now());
+    this._pruneSeen();
+    // Persist before emitting: if the daemon dies after accepting the
+    // webhook, the retry after restart is still recognised as a replay.
+    this._persistSeen();
     return false;
   }
 

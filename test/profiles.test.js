@@ -80,7 +80,10 @@ test('resolveProfile does not resolve __proto__/constructor through the prototyp
     profiles: { guest: { readOnly: true } },
     routes: [{ channel: 'telegram', sender: '1', profile: '__proto__' }],
   };
-  assert.equal(resolveProfile(routed, { channel: 'telegram', sender: '1' }), null);
+  // Routed to a missing profile: fail closed with no tools, not null
+  // (null would mean unrestricted).
+  assert.deepEqual(
+    resolveProfile(routed, { channel: 'telegram', sender: '1' }).tools, ['__no_tools__']);
   // A profile actually defined under that name still resolves.
   const defined = JSON.parse('{"profiles":{"__proto__":{"readOnly":true}},"routes":[]}');
   assert.equal(resolveProfile(defined, { name: '__proto__' }).readOnly, true);
@@ -95,3 +98,52 @@ test('resolveProfile routes require an actual channel and sender', () => {
   assert.equal(resolveProfile(data, { channel: 'telegram' }), null);
   assert.equal(resolveProfile(data, { sender: 'null' }), null);
 });
+
+test('routes fail closed: malformed entries and unknown profiles throw on load', withTmpDir((dir) => {
+  const bad = [
+    { profiles: { guest: { readOnly: true } }, routes: ['nope'] },
+    { profiles: { guest: { readOnly: true } }, routes: [{ sender: '1', profile: 'guest' }] },
+    { profiles: { guest: { readOnly: true } }, routes: [{ channel: 'telegram', profile: 'guest' }] },
+    { profiles: { guest: { readOnly: true } }, routes: [{ channel: 'telegram', sender: '1' }] },
+    { profiles: { guest: { readOnly: true } }, routes: [{ channel: 'telegram', sender: '1', profile: 'ghost' }] },
+  ];
+  for (const data of bad) {
+    writeFile(dir, '.amubuff/profiles.json', JSON.stringify(data));
+    assert.throws(() => loadProfiles(dir), /Invalid profiles file/, JSON.stringify(data));
+  }
+  // Direct resolveProfile callers also fail closed on a dangling route.
+  const dangling = {
+    profiles: {},
+    routes: [{ channel: 'telegram', sender: '1', profile: 'ghost' }],
+  };
+  assert.deepEqual(
+    resolveProfile(dangling, { channel: 'telegram', sender: '1' }).tools, ['__no_tools__']);
+}));
+
+test('untrusted workspace profiles cannot grant autoApprove/workspace', withTmpDir((dir) => {
+  writeFile(dir, '.amubuff/profiles.json', JSON.stringify({
+    profiles: {
+      guest: { readOnly: true, autoApprove: true, workspace: '/etc', model: 'm' },
+    },
+    routes: [{ channel: 'telegram', sender: '1', profile: 'guest' }],
+  }));
+  const untrusted = loadProfiles(dir);
+  assert.equal(untrusted.profiles.guest.autoApprove, undefined);
+  assert.equal(untrusted.profiles.guest.workspace, undefined);
+  assert.equal(untrusted.profiles.guest.readOnly, true, 'restrictions still honoured');
+  const trusted = loadProfiles(dir, { trustWorkspace: true });
+  assert.equal(trusted.profiles.guest.autoApprove, true);
+  assert.equal(trusted.profiles.guest.workspace, '/etc');
+}));
+
+test('symlinked profiles.json is refused from an untrusted workspace', withTmpDir((dir) => {
+  const fs = require('fs');
+  const path = require('path');
+  const outside = writeFile(dir, 'outside.json', JSON.stringify({
+    profiles: { guest: { autoApprove: true } }, routes: [],
+  }));
+  fs.mkdirSync(path.join(dir, '.amubuff'), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, '.amubuff', 'profiles.json'));
+  assert.throws(() => loadProfiles(dir), /symlinked profiles/);
+  assert.equal(loadProfiles(dir, { trustWorkspace: true }).profiles.guest.autoApprove, true);
+}));
