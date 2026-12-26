@@ -363,7 +363,7 @@ argument-hint: <number>
 - サーバーの起動失敗や設定エラーは TUI/プレーンのログに表示され、他の機能は継続します。
 - 設定を共有する場合は、`env` に秘密情報を直接書かず、必要に応じて `.amubuff/mcp.json` 自体をコミット対象外にしてください。
 - `--no-mcp` または `AMUBUFF_NO_MCP=1` で MCP を無効化できます。
-- MCP サーバーとプラグインは、信頼したワークスペース（`--trust-workspace` / `AMUBUFF_TRUST_WORKSPACE=1`）でのみ起動・読み込みされます。MCP サーバーへは環境変数の最小限のみ渡し、API キー等は継承しません。
+- MCPとプラグインは既定で無効になりました。使う場合は `--trust-workspace` を付けて起動してください。信頼したワークスペース（`--trust-workspace` / `AMUBUFF_TRUST_WORKSPACE=1`）でのみ起動・読み込みされます。MCP サーバーへは環境変数の最小限のみ渡し、API キー等は継承しません。
 
 ## サブエージェント
 
@@ -459,6 +459,8 @@ amubuff daemon run       # フォアグラウンド（systemd等向け）
 
 ### チャネル連携（Telegram / Discord / Slack / LINE）
 
+> 既存利用者へ: Slack/Discordは署名検証が必須になり、`webhookSecret`だけの設定では401になります。Slackは `SLACK_SIGNING_SECRET`、Discordは `DISCORD_PUBLIC_KEY` を設定してください。
+
 未設定チャネルは無効のままです。設定は環境変数か `.amubuff/channels.json`（秘密情報は環境変数推奨）。
 
 ```bash
@@ -509,7 +511,7 @@ Discord/Slackの旧 `webhookSecret`（カスタムヘッダ）は実サービス
 ```
 
 `amubuff --profile guest`、TUIでは `/profile guest` で切替。デーモン経由のメッセージは
-チャネル＋送信者IDで自動ルーティングされます。`tools` で許可リスト、`readOnly` で書き込み系を全て禁止できます。
+チャネル＋送信者IDで自動ルーティングされます。`tools` で許可リスト、`readOnly` で書き込み系を全て禁止できます。`readOnly` で使えるのは `read`、`grep`、`glob`、`repo_map`、`code_search`、`memory_search`、`skill_list`、`skill_load`、`web_search`、`todoread`、`view_image` の11ツールだけで、`web_fetch`・browser系・MCP・プラグイン・書き込み系は使えません。
 
 ### リポジトリマップ / BM25検索 / 自己検証 / プランモード
 
@@ -524,7 +526,7 @@ Discord/Slackの旧 `webhookSecret`（カスタムヘッダ）は実サービス
   `browser_eval` / `browser_text` ツールがCDP経由で操作します（接続先は `AMUBUFF_BROWSER_ENDPOINT`）。
   WebSocketは自前実装。実ブラウザでの動作は未検証です
 - 画像: `view_image` ツールで画像を添付（vision対応モデルが必要）
-- Web: `web_search` / `web_fetch`。`BRAVE_API_KEY` / `TAVILY_API_KEY` があればそちら、無ければDuckDuckGo Lite
+- Web: `web_search` / `web_fetch`。`web_fetch`とbrowser系ツールは `bash` カテゴリで確認されます。bashをセッション中ずっと許可すると、これらも自動許可になります。`BRAVE_API_KEY` / `TAVILY_API_KEY` があればそちら、無ければDuckDuckGo Lite
 - サンドボックス: bashツールの実行先を切り替えられます
 
 ```bash

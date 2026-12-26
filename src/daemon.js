@@ -859,7 +859,10 @@ class Daemon {
       && typeof this.channels.hasWebhookAuth === 'function'
       && this.channels.hasWebhookAuth(channelMatch[1]);
     if (!channelAuthed && !this._authorized(req)) {
-      return this._sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      const hint = channelMatch && (channelMatch[1] === 'slack' || channelMatch[1] === 'discord')
+        ? `${channelMatch[1]} webhook requires signature verification: set ${channelMatch[1] === 'slack' ? 'SLACK_SIGNING_SECRET' : 'DISCORD_PUBLIC_KEY'} (webhookSecret alone is not accepted)`
+        : undefined;
+      return this._sendJson(res, 401, { ok: false, error: 'unauthorized', ...(hint ? { hint } : {}) });
     }
 
     const rawBody = await this._readBody(req);
